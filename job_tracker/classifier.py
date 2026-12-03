@@ -1,0 +1,217 @@
+from typing import Protocol
+
+from job_tracker.constants import LOGIC_VERSION, MAX_BODY_CHARS
+from job_tracker.errors import ClassificationError
+from job_tracker.models import Classification, EmailMessage, RuleHints, Status
+from job_tracker.rules import route_email
+from job_tracker.store import Store
+
+_EMPTY = {"", "unknown", "n/a", "na", "none", "null"}
+
+CLASSIFY_TOOL = {
+    "name": "record_classification",
+    "description": "Record the classification for one job-application email.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "company": {"type": "string", "description": "Employer. Empty if the body does not state it."},
+            "role": {"type": "string", "description": "Job title. Empty if the body does not state it."},
+            "status": {
+                "type": "string",
+                "enum": ["applied", "rejected", "interview", "needs_action"],
+            },
+            "confidence": {"type": "number"},
+            "reason": {"type": "string"},
+        },
+        "required": ["company", "role", "status", "confidence", "reason"],
+    },
+}
+
+FOLLOWUP_TOOL = {
+    "name": "record_followup",
+    "description": "Record a follow-up email draft. Do not send it.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "subject": {"type": "string"},
+            "body": {"type": "string"},
+        },
+        "required": ["subject", "body"],
+    },
+}
+
+SYSTEM_PROMPT = """You classify one job-application email for a personal tracker.
+The subject line is not evidence of status. These subjects are often rejections:
+"Thank you for applying", "Important information about your application",
+"Update on your application", and "Thank you for your interest".
+Greenhouse, Ashby, and Workday use those subjects for rejections. Read the body.
+status must be applied, rejected, interview, or needs_action.
+applied: the application was submitted or receipt was confirmed, and the body is not a rejection.
+rejected: the employer declined, filled the role, or moved on with other people.
+interview: they invite the person to a screen, call, or interview.
+needs_action: they ask for a form, assessment, document, or reply.
+Leave company and role empty when the body does not state them. Do not invent them.
+confidence is from 0 to 1. reason is one short sentence about the body."""
+
+
+class LLMClient(Protocol):
+    def classify(self, email: EmailMessage, hints: RuleHints) -> Classification:
+        """Return a classification for one message."""
+
+    def write_followup(self, prompt: str) -> tuple[str, str]:
+        """Return (subject, body) for a draft. Do not send mail."""
+
+
+def build_user_prompt(email: EmailMessage, hints: RuleHints) -> str:
+    body = email.body[:MAX_BODY_CHARS]
+    if len(email.body) > MAX_BODY_CHARS:
+        body += "\n[truncated]"
+    guess = hints.body_status.value if hints.body_status else ""
+    return (
+        f"From: {email.from_addr}\n"
+        f"Subject: {email.subject}\n"
+        f"Date: {email.date.isoformat()}\n\n"
+        "Rule hints can be wrong. Do not take status from the subject.\n"
+        f"company hint: {hints.company or ''}\n"
+        f"role hint: {hints.role or ''}\n"
+        f"source hint: {hints.source or ''}\n"
+        f"body status guess: {guess}\n"
+        f"body status reason: {hints.body_reason}\n\n"
+        f"Body:\n{body}\n"
+    )
+
+
+def apply_body_guard(email: EmailMessage, classification: Classification) -> Classification:
+    """A clear rejection in the body wins over a friendly subject or a model miss."""
+    from job_tracker.rules import detect_body_status
+
+    body_status, body_reason = detect_body_status(email.body)
+    if body_status != Status.REJECTED or classification.status == Status.REJECTED:
+        return classification
+    return classification.model_copy(
+        update={
+            "status": Status.REJECTED,
+            "confidence": max(classification.confidence, 0.85),
+            "reason": (f"{body_reason} Body rejection language overrides a positive subject."),
+        }
+    )
+
+
+def classification_from_payload(payload: dict, hints: RuleHints) -> Classification:
+    try:
+        status = Status(str(payload.get("status", "")).strip().lower())
+    except ValueError as exc:
+        raise ClassificationError(f"Model returned an unknown status: {payload.get('status')!r}.") from exc
+    confidence = _confidence(payload.get("confidence", 0))
+    company = _blank_to_none(payload.get("company")) or hints.company
+    role = _blank_to_none(payload.get("role")) or hints.role
+    reason = str(payload.get("reason") or "").strip() or "Classified from the email body."
+    return Classification(
+        company=company,
+        role=role,
+        status=status,
+        confidence=confidence,
+        reason=reason,
+        method="llm",
+        source=hints.source or "Email",
+    )
+
+
+def tool_input(message: object, name: str) -> dict:
+    content = getattr(message, "content", None)
+    if content is None and isinstance(message, dict):
+        content = message.get("content", [])
+    for block in content or []:
+        if isinstance(block, dict):
+            block_type = block.get("type")
+            block_name = block.get("name")
+            data = block.get("input")
+        else:
+            block_type = getattr(block, "type", None)
+            block_name = getattr(block, "name", None)
+            data = getattr(block, "input", None)
+        if block_type == "tool_use" and block_name == name and isinstance(data, dict):
+            return data
+    raise ClassificationError("Model response did not include the expected tool output.")
+
+
+class AnthropicClassifier:
+    def __init__(self, client: object, model: str):
+        self._client = client
+        self._model = model
+
+    def classify(self, email: EmailMessage, hints: RuleHints) -> Classification:
+        message = self._client.messages.create(
+            model=self._model,
+            max_tokens=400,
+            temperature=0,
+            system=SYSTEM_PROMPT,
+            tools=[CLASSIFY_TOOL],
+            tool_choice={"type": "tool", "name": "record_classification"},
+            messages=[{"role": "user", "content": build_user_prompt(email, hints)}],
+        )
+        classification = classification_from_payload(
+            tool_input(message, "record_classification"),
+            hints,
+        )
+        return apply_body_guard(email, classification)
+
+    def write_followup(self, prompt: str) -> tuple[str, str]:
+        message = self._client.messages.create(
+            model=self._model,
+            max_tokens=400,
+            temperature=0.2,
+            tools=[FOLLOWUP_TOOL],
+            tool_choice={"type": "tool", "name": "record_followup"},
+            messages=[{"role": "user", "content": prompt}],
+        )
+        payload = tool_input(message, "record_followup")
+        subject = " ".join(str(payload.get("subject") or "").split())
+        body = str(payload.get("body") or "").strip()
+        if not body:
+            raise ClassificationError("Model returned an empty follow-up draft.")
+        if not subject:
+            subject = "Following up on my application"
+        return subject, body
+
+
+def classify_email(
+    email: EmailMessage,
+    *,
+    store: Store,
+    llm: LLMClient,
+    owner_email: str = "",
+) -> Classification | None:
+    cached = store.get_classification(email.id, LOGIC_VERSION)
+    if cached is not None:
+        return cached
+    decision = route_email(email, owner_email)
+    if decision.action == "skip":
+        return None
+    if decision.action == "rules":
+        if decision.classification is None:
+            raise ClassificationError("Rules route did not include a classification.")
+        result = decision.classification
+    else:
+        result = apply_body_guard(email, llm.classify(email, decision.hints))
+    store.save_classification(email.id, result, LOGIC_VERSION)
+    return result
+
+
+def _blank_to_none(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() in _EMPTY:
+        return None
+    return text
+
+
+def _confidence(value: object) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    if number > 1 and number <= 100:
+        number = number / 100
+    return max(0.0, min(1.0, number))

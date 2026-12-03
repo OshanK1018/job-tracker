@@ -1,0 +1,125 @@
+import sqlite3
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+from job_tracker.models import Classification
+
+
+class Store:
+    """Local cache. Message ids and classifications stay on disk, never in git."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path)
+        self._conn.row_factory = sqlite3.Row
+        self._init()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _init(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS classifications (
+                message_id TEXT PRIMARY KEY,
+                version TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS followup_drafts (
+                app_key TEXT PRIMARY KEY,
+                drafted_on TEXT NOT NULL,
+                gmail_draft_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS contacts (
+                app_key TEXT PRIMARY KEY,
+                email TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        self._conn.commit()
+
+    def get_classification(self, message_id: str, version: str) -> Classification | None:
+        row = self._conn.execute(
+            "SELECT version, payload FROM classifications WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        if row is None or row["version"] != version:
+            return None
+        return Classification.model_validate_json(row["payload"])
+
+    def save_classification(self, message_id: str, classification: Classification, version: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO classifications (message_id, version, payload, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                version = excluded.version,
+                payload = excluded.payload,
+                created_at = excluded.created_at
+            """,
+            (message_id, version, classification.model_dump_json(), datetime.now(UTC).isoformat()),
+        )
+        self._conn.commit()
+
+    def followup_dates(self) -> dict[str, date]:
+        rows = self._conn.execute("SELECT app_key, drafted_on FROM followup_drafts").fetchall()
+        return {row["app_key"]: date.fromisoformat(row["drafted_on"]) for row in rows}
+
+    def save_followup(self, app_key: str, drafted_on: date, draft_id: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO followup_drafts (app_key, drafted_on, gmail_draft_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(app_key) DO UPDATE SET
+                drafted_on = excluded.drafted_on,
+                gmail_draft_id = excluded.gmail_draft_id
+            """,
+            (app_key, drafted_on.isoformat(), draft_id),
+        )
+        self._conn.commit()
+
+    def save_contact(self, app_key: str, email: str) -> None:
+        if not app_key or not email:
+            return
+        self._conn.execute(
+            """
+            INSERT INTO contacts (app_key, email) VALUES (?, ?)
+            ON CONFLICT(app_key) DO UPDATE SET email = excluded.email
+            """,
+            (app_key, email),
+        )
+        self._conn.commit()
+
+    def get_contact(self, app_key: str) -> str:
+        row = self._conn.execute("SELECT email FROM contacts WHERE app_key = ?", (app_key,)).fetchone()
+        if row is None:
+            return ""
+        return row["email"]
+
+    def get_meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        return row["value"]
+
+    def set_meta(self, key: str, value: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+        self._conn.commit()

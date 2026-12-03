@@ -1,1 +1,175 @@
 # job-tracker
+
+A personal job-search inbox tracker. It reads application email from Gmail, keeps one row per company and role in a Google Sheet, and saves follow-up drafts in Gmail. It does not send email.
+
+## What it does
+
+1. Search Gmail since a date for application mail.
+2. Drop job alerts, "jobs you might like" suggestions, Dice promos, Handshake match/profile mail, and security-code / OTP / verification mail.
+3. Classify what is left as `applied`, `rejected`, `interview`, or `needs_action`.
+4. Merge messages into one row per company and role. The latest message sets the status.
+5. Upsert a Google Sheet. A Notes cell you edited is left alone.
+6. For `applied` rows with no update for 10 days, write a short follow-up **draft**.
+
+## Privacy
+
+This repo is public. It does not contain API keys, OAuth secrets, tokens, or real mail.
+
+- Gmail scopes are `gmail.readonly` and `gmail.compose`. Sheets uses the spreadsheets scope.
+- Google has no drafts-only scope. `gmail.compose` is what the drafts API requires, and the consent screen may mention sending. This program never calls send, trash, modify, or delete. The only write is `drafts.create`.
+- Mail bodies are sent to Anthropic only when a message is not handled by the local rules, and only the first 4,000 characters. Results are cached in local sqlite by Gmail message id so a rerun does not classify the same message again.
+- `.env`, `token*.json`, `credentials*.json`, `data/`, and `*.csv` are gitignored. Do not publish the spreadsheet.
+- GitHub Actions logs for a public repo are public. `followups` prints only counts when `CI` or `GITHUB_ACTIONS` is set, and when you pass `--quiet`. The daily workflow passes `--quiet`. Do not log subjects, bodies, addresses, company names, roles, or draft text.
+
+## Setup
+
+You need Python 3.11+ and a browser for the one-time Google login.
+
+### 1. Install
+
+```bash
+uv sync --extra dev
+```
+
+Or, with pip:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+### 2. Google Cloud OAuth (desktop client)
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a project (or pick one you already use for this).
+2. APIs & Services → Library. Enable **Gmail API** and **Google Sheets API**.
+3. APIs & Services → OAuth consent screen.
+   - User type: External (a personal Gmail account is fine).
+   - Add the app name and your email as the support contact.
+   - Add yourself as a **test user**. While the app is in testing, only test users can sign in.
+   - You do not need to submit the app for verification to use it yourself.
+4. APIs & Services → Credentials → Create credentials → **OAuth client ID**.
+   - Application type: **Desktop app**.
+   - Download the JSON file.
+5. Save that file as `credentials.json` in this directory (or another path you set as `GOOGLE_CREDENTIALS_PATH`). Do not commit it.
+6. Create a Google Sheet. Put the spreadsheet id in `SHEET_ID`. The id is the long string in the URL:
+
+   `https://docs.google.com/spreadsheets/d/<SHEET_ID>/edit`
+
+   The account you authorize must be allowed to edit that sheet. The tool creates a tab named `Applications` if it is missing.
+
+### 3. Anthropic
+
+Create an API key in the Anthropic console. Classifications and follow-up drafts use it. The default model is `claude-sonnet-4-5`. Set `ANTHROPIC_MODEL` to change it.
+
+### 4. Environment
+
+```bash
+cp .env.example .env
+```
+
+Fill in:
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `ANTHROPIC_API_KEY` | yes, for sync and for creating drafts | Claude API key |
+| `ANTHROPIC_MODEL` | no | Defaults to `claude-sonnet-4-5` |
+| `GOOGLE_CREDENTIALS_PATH` | yes, until a token exists | Desktop OAuth client JSON |
+| `GOOGLE_TOKEN_PATH` | created for you | Refresh token from the browser login |
+| `SHEET_ID` | yes | Spreadsheet id |
+| `SHEET_TAB` | no | Defaults to `Applications` |
+| `OWNER_EMAIL` | no | Extra way to recognize your sent mail. The `SENT` label is enough for a normal mailbox |
+| `DATABASE_PATH` | no | Defaults to `data/job_tracker.sqlite` |
+| `FOLLOWUP_QUIET_DAYS` | no | Defaults to `10` |
+| `FOLLOWUP_REDRAFT_DAYS` | no | Defaults to `7` |
+| `TRACKER_TIMEZONE` | no | IANA name for "today". Wins over `TZ`. Defaults to `America/New_York` |
+
+The first `backfill` or `sync` opens a browser. Approve access. `token.json` is written with mode `600`. If you delete it, the browser flow runs again. If a command says the scopes are insufficient, delete `token.json` and sign in again.
+
+## Usage
+
+```bash
+uv run job-tracker backfill --since 2026-10-20
+uv run job-tracker sync
+uv run job-tracker followups --dry-run
+uv run job-tracker followups
+uv run job-tracker followups --quiet
+```
+
+`backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced. "Today" is the calendar date in `TRACKER_TIMEZONE` (or `TZ` if that is unset), default `America/New_York`, not UTC.
+
+`followups --dry-run` prints drafts and does not create them. Without `--dry-run`, drafts are saved in Gmail Drafts. A row is skipped if a draft for that application was saved less than 7 days ago. Open the draft, fill in the recipient if it is blank (no-reply addresses are not used), and send it yourself if you want to. `--quiet`, or a `CI` / `GITHUB_ACTIONS` environment, prints only how many follow-ups were due. Use that anywhere logs are retained.
+
+Sheet columns:
+
+`Company`, `Role`, `Source`, `Date applied`, `Last update`, `Status`, `Days since last update`, `Follow-up due`, `Gmail link`, `Notes`
+
+`Days since last update` and `Follow-up due` refresh when sync runs. Status is rewritten from mail. Notes are kept.
+
+## Architecture
+
+```mermaid
+flowchart TD
+  search[Gmail search since a date]
+  drop[Drop alerts, promos, and OTP mail]
+  rules[Rules extract company and role]
+  gate{Greenhouse, Ashby, Workday, recruiter, or ambiguous?}
+  body[Status from the confirmation template]
+  claude[Claude structured classification]
+  cache[Sqlite cache by message id]
+  merge[Merge on normalized company plus role]
+  sheet[Upsert the sheet and keep Notes]
+  due{Applied and quiet 10 or more days?}
+  draft[Claude writes a short follow-up]
+  gmail[Save a Gmail draft]
+
+  search --> drop --> rules --> gate
+  gate -->|No, confident confirmation| body
+  gate -->|Yes| claude
+  body --> cache
+  claude --> cache
+  cache --> merge --> sheet --> due
+  due -->|Yes| draft --> gmail
+```
+
+Subjects lie. "Thank you for applying", "Important information about your application", "Update on your application", and "Thank you for your interest" are often rejections in the body, especially from Greenhouse (`no-reply@us.greenhouse-mail.io`), Ashby (`no-reply@ashbyhq.com`), and Workday. Rules may pull out the company and the role. Status is taken from the body. Those senders, plus recruiter mail and anything ambiguous, go to Claude. A clear rejection phrase in the body overrides a model answer of `applied`.
+
+Confident local templates, when the body does not contradict them:
+
+- ZipRecruiter: subject `Your "ROLE" application is complete`, company in the body before `!` (`at Northwind Labs!`).
+- Workable: `Thanks for applying to {Company}`.
+- LinkedIn: `Your application was sent to {Company}`, role in the body. Mail from `jobalerts-noreply@linkedin.com` is dropped.
+- Handshake: `Application sent to {Company}`. Match and profile mail is dropped.
+- Indeed: `Indeed Application: {Role}`.
+- CareerPlug confirmations.
+- Your own sent mail: `{Role} application — {Name}`. The name is you, not the company. The company comes from a `Company:` line or the To display name.
+- Workday: the company is often only the From local part, such as `acme@myworkday.com`. Status still comes from the model.
+
+Rows with no role are kept separate per Gmail thread so two Greenhouse applications at the same company are not collapsed. A later message on that thread that names the role updates the row. `Northwind Labs, Inc.` and `Northwind Labs` are the same company.
+
+## Scheduled sync
+
+`.github/workflows/daily.yml` is disabled. The schedule is commented out, and the job is skipped unless the repository variable `ENABLE_DAILY_SYNC` is `true`.
+
+To turn it on:
+
+1. Finish the local browser login so `token.json` exists.
+2. Add GitHub Actions secrets: `ANTHROPIC_API_KEY`, `SHEET_ID`, `GOOGLE_CREDENTIALS_JSON` (the whole credentials file), `GOOGLE_TOKEN_JSON` (the whole token file).
+3. Add a repository variable `ENABLE_DAILY_SYNC` with the value `true`.
+4. Uncomment the `schedule` block in `.github/workflows/daily.yml`.
+
+The workflow runs `sync` and then `followups --quiet`. It still only creates drafts. `--quiet` keeps mail and draft text out of the Actions log.
+
+## Tests
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+```
+
+Tests use synthetic employers (Northwind Labs, Bluebird Analytics, and similar) and never call Gmail, Sheets, or Anthropic. CI on pull requests runs the same checks.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

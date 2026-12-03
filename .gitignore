@@ -1,0 +1,22 @@
+# Secrets and local OAuth material. Never commit these.
+.env
+.env.*
+!.env.example
+token*.json
+credentials*.json
+
+# Local mailbox cache and generated exports.
+data/
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.python-version
