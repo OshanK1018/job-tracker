@@ -1,0 +1,58 @@
+# DISABLED by default.
+#
+# This file does not schedule anything. The cron block below is commented out,
+# and the job is skipped unless the repository variable ENABLE_DAILY_SYNC is
+# the string "true".
+#
+# To enable a daily run:
+# 1. Complete the local OAuth flow so token.json exists (see README).
+# 2. Add GitHub Actions secrets:
+#      ANTHROPIC_API_KEY
+#      SHEET_ID
+#      GOOGLE_CREDENTIALS_JSON   (full contents of credentials.json)
+#      GOOGLE_TOKEN_JSON         (full contents of token.json)
+# 3. Add a repository variable ENABLE_DAILY_SYNC=true.
+# 4. Uncomment the schedule block below.
+#
+# The job runs sync, then followups. It creates Gmail drafts only.
+# It does not send, delete, archive, or relabel mail.
+
+name: daily-sync (disabled)
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "0 14 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: ${{ vars.ENABLE_DAILY_SYNC == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install
+        run: uv sync --frozen --extra dev
+      - name: Write Google credentials
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+        run: |
+          printf '%s' "$GOOGLE_CREDENTIALS_JSON" > credentials.json
+          printf '%s' "$GOOGLE_TOKEN_JSON" > token.json
+          chmod 600 credentials.json token.json
+      - name: Sync and draft follow-ups
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GOOGLE_CREDENTIALS_PATH: credentials.json
+          GOOGLE_TOKEN_PATH: token.json
+        run: |
+          uv run job-tracker sync
+          uv run job-tracker followups

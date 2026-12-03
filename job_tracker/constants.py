@@ -1,0 +1,25 @@
+LOGIC_VERSION = "1"
+MAX_BODY_CHARS = 4000
+
+GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GMAIL_COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
+SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+
+# gmail.compose is the narrowest Google scope that can create drafts.
+# This program calls drafts.create only. It never calls send, trash, modify, or delete.
+SCOPES = [GMAIL_READONLY_SCOPE, GMAIL_COMPOSE_SCOPE, SHEETS_SCOPE]
+
+SHEET_HEADERS = [
+    "Company",
+    "Role",
+    "Source",
+    "Date applied",
+    "Last update",
+    "Status",
+    "Days since last update",
+    "Follow-up due",
+    "Gmail link",
+    "Notes",
+]
+
+MISSING_ROLE = "__missing_role__"
