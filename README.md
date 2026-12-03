@@ -19,6 +19,7 @@ This repo is public. It does not contain API keys, OAuth secrets, tokens, or rea
 - Google has no drafts-only scope. `gmail.compose` is what the drafts API requires, and the consent screen may mention sending. This program never calls send, trash, modify, or delete. The only write is `drafts.create`.
 - Mail bodies are sent to Anthropic only when a message is not handled by the local rules, and only the first 4,000 characters. Results are cached in local sqlite by Gmail message id so a rerun does not classify the same message again.
 - `.env`, `token*.json`, `credentials*.json`, `data/`, and `*.csv` are gitignored. Do not publish the spreadsheet.
+- GitHub Actions logs for a public repo are public. `followups` prints only counts when `CI` or `GITHUB_ACTIONS` is set, and when you pass `--quiet`. The daily workflow passes `--quiet`. Do not log subjects, bodies, addresses, company names, roles, or draft text.
 
 ## Setup
 
@@ -81,6 +82,7 @@ Fill in:
 | `DATABASE_PATH` | no | Defaults to `data/job_tracker.sqlite` |
 | `FOLLOWUP_QUIET_DAYS` | no | Defaults to `10` |
 | `FOLLOWUP_REDRAFT_DAYS` | no | Defaults to `7` |
+| `TRACKER_TIMEZONE` | no | IANA name for "today". Wins over `TZ`. Defaults to `America/New_York` |
 
 The first `backfill` or `sync` opens a browser. Approve access. `token.json` is written with mode `600`. If you delete it, the browser flow runs again. If a command says the scopes are insufficient, delete `token.json` and sign in again.
 
@@ -91,11 +93,12 @@ uv run job-tracker backfill --since 2026-10-20
 uv run job-tracker sync
 uv run job-tracker followups --dry-run
 uv run job-tracker followups
+uv run job-tracker followups --quiet
 ```
 
-`backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced.
+`backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced. "Today" is the calendar date in `TRACKER_TIMEZONE` (or `TZ` if that is unset), default `America/New_York`, not UTC.
 
-`followups --dry-run` prints drafts and does not create them. Without `--dry-run`, drafts are saved in Gmail Drafts. A row is skipped if a draft for that application was saved less than 7 days ago. Open the draft, fill in the recipient if it is blank (no-reply addresses are not used), and send it yourself if you want to.
+`followups --dry-run` prints drafts and does not create them. Without `--dry-run`, drafts are saved in Gmail Drafts. A row is skipped if a draft for that application was saved less than 7 days ago. Open the draft, fill in the recipient if it is blank (no-reply addresses are not used), and send it yourself if you want to. `--quiet`, or a `CI` / `GITHUB_ACTIONS` environment, prints only how many follow-ups were due. Use that anywhere logs are retained.
 
 Sheet columns:
 
@@ -155,7 +158,7 @@ To turn it on:
 3. Add a repository variable `ENABLE_DAILY_SYNC` with the value `true`.
 4. Uncomment the `schedule` block in `.github/workflows/daily.yml`.
 
-The workflow runs `sync` and then `followups`. It still only creates drafts.
+The workflow runs `sync` and then `followups --quiet`. It still only creates drafts. `--quiet` keeps mail and draft text out of the Actions log.
 
 ## Tests
 

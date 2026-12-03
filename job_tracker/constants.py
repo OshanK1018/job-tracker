@@ -1,3 +1,8 @@
+# Bump this whenever classification behavior changes: sender rules, body-status
+# phrases, routing in job_tracker/rules.py, or the classifier prompt.
+# The sqlite cache key includes this string. Leaving it unchanged reuses stale
+# statuses after a logic change. tests/test_logic_version.py hashes rules.py
+# and CONTRIBUTING.md explains the same step.
 LOGIC_VERSION = "1"
 MAX_BODY_CHARS = 4000
 

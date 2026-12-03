@@ -64,6 +64,7 @@ def test_gitignore_and_env_example():
             "GOOGLE_TOKEN_PATH",
             "SHEET_TAB",
             "DATABASE_PATH",
+            "TRACKER_TIMEZONE",
         }
         if key in allowed:
             continue

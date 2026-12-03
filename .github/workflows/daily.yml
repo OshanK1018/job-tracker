@@ -16,6 +16,9 @@
 #
 # The job runs sync, then followups. It creates Gmail drafts only.
 # It does not send, delete, archive, or relabel mail.
+# followups --quiet prints counts only. This repo is public, so Actions
+# logs must not contain subjects, bodies, addresses, or draft text.
+# Quiet mode is also automatic when CI or GITHUB_ACTIONS is set.
 
 name: daily-sync (disabled)
 
@@ -55,4 +58,4 @@ jobs:
           GOOGLE_TOKEN_PATH: token.json
         run: |
           uv run job-tracker sync
-          uv run job-tracker followups
+          uv run job-tracker followups --quiet

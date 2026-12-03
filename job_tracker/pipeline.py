@@ -1,7 +1,8 @@
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 
 from job_tracker.classifier import LLMClient, classify_email
+from job_tracker.clock import local_today
 from job_tracker.config import Settings
 from job_tracker.constants import LOGIC_VERSION
 from job_tracker.filters import build_search_query
@@ -109,7 +110,7 @@ def run_sync(
     llm: LLMClient | None = None,
     store: Store | None = None,
 ) -> SyncStats:
-    today = today or datetime.now(UTC).date()
+    today = today or local_today(settings)
     own_store = store is None
     store = store or Store(settings.database_path)
     try:
@@ -144,7 +145,7 @@ def run_followups(
     llm: LLMClient | None = None,
     store: Store | None = None,
 ) -> list[FollowupResult]:
-    today = today or datetime.now(UTC).date()
+    today = today or local_today(settings)
     own_store = store is None
     store = store or Store(settings.database_path)
     try:
@@ -208,7 +209,7 @@ def _run(
     store: Store | None,
     close_store: bool = True,
 ) -> SyncStats:
-    today = today or datetime.now(UTC).date()
+    today = today or local_today(settings)
     own_store = store is None
     store = store or Store(settings.database_path)
     try:

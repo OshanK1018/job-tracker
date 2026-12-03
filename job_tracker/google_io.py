@@ -138,9 +138,8 @@ def build_llm(settings: Settings):
 
 
 def _scopes_ok(creds: object) -> bool:
+    """Every required scope must be present. An empty list is not valid."""
     granted = set(getattr(creds, "scopes", None) or [])
-    if not granted:
-        return True
     return set(SCOPES).issubset(granted)
 
 

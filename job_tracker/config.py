@@ -46,6 +46,7 @@ class Settings(BaseModel):
     followup_redraft_days: int = 7
     sync_overlap_days: int = 1
     initial_sync_days: int = 14
+    timezone: str = "America/New_York"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,6 +64,7 @@ class Settings(BaseModel):
             followup_redraft_days=_env_int("FOLLOWUP_REDRAFT_DAYS", 7),
             sync_overlap_days=_env_int("SYNC_OVERLAP_DAYS", 1),
             initial_sync_days=_env_int("INITIAL_SYNC_DAYS", 14),
+            timezone=_env("TRACKER_TIMEZONE") or _env("TZ") or "America/New_York",
         )
 
     def require_google_files(self) -> None:

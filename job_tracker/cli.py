@@ -1,9 +1,11 @@
+import os
 from datetime import date
 
 import typer
 
 from job_tracker.config import Settings
 from job_tracker.errors import JobTrackerError
+from job_tracker.followups import FollowupResult
 from job_tracker.pipeline import SyncStats, run_backfill, run_followups, run_sync
 
 app = typer.Typer(
@@ -31,9 +33,9 @@ def sync() -> None:
 
 
 @app.command()
-def followups(dry_run: bool = False) -> None:
+def followups(dry_run: bool = False, quiet: bool = False) -> None:
     """Draft follow-ups for applications with no update in 10 or more days."""
-    _guard(lambda: _followups(dry_run))
+    _guard(lambda: _followups(dry_run, quiet=quiet))
 
 
 def _backfill(since: str) -> None:
@@ -45,10 +47,29 @@ def _sync() -> None:
     _print_stats(run_sync(Settings.from_env()))
 
 
-def _followups(dry_run: bool) -> None:
+def _followups(dry_run: bool, quiet: bool = False) -> None:
     results = run_followups(Settings.from_env(), dry_run=dry_run)
+    _print_followups(results, dry_run=dry_run, quiet=quiet_logs(quiet))
+
+
+def quiet_logs(explicit: bool) -> bool:
+    """Public CI logs must not contain mail. `--quiet` or CI forces counts only."""
+    if explicit:
+        return True
+    return _env_flag("CI") or _env_flag("GITHUB_ACTIONS")
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+def _print_followups(results: list[FollowupResult], *, dry_run: bool, quiet: bool) -> None:
     if not results:
         typer.echo("No follow-ups due.")
+        return
+    if quiet:
+        typer.echo(f"Follow-ups due: {len(results)}.")
+        _print_followup_footer(len(results), dry_run=dry_run)
         return
     for item in results:
         role = item.role or "(role not listed)"
@@ -56,10 +77,14 @@ def _followups(dry_run: bool) -> None:
         typer.echo(f"  Subject: {item.subject}")
         typer.echo(item.body)
         typer.echo("")
+    _print_followup_footer(len(results), dry_run=dry_run)
+
+
+def _print_followup_footer(count: int, *, dry_run: bool) -> None:
     if dry_run:
         typer.echo("Dry run: no drafts were created.")
     else:
-        typer.echo(f"Created {len(results)} draft(s). Nothing was sent.")
+        typer.echo(f"Created {count} draft(s). Nothing was sent.")
 
 
 def parse_since(value: str) -> date:

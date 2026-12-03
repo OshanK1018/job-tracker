@@ -1,3 +1,5 @@
+# Changing this module changes who is classified and what status they get.
+# Bump LOGIC_VERSION in job_tracker/constants.py in the same change.
 import re
 from typing import Literal
 
