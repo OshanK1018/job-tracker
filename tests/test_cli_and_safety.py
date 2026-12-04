@@ -74,7 +74,7 @@ def test_gitignore_and_env_example():
         }
         if key in allowed:
             continue
-        if key in {"FOLLOWUP_QUIET_DAYS", "FOLLOWUP_REDRAFT_DAYS"}:
+        if key in {"FOLLOWUP_QUIET_DAYS", "FOLLOWUP_REDRAFT_DAYS", "FALLBACK_ABORT_AFTER"}:
             assert value.strip().isdigit()
             continue
         assert value.strip() == "", key

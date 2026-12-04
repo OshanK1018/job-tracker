@@ -6,6 +6,7 @@ from job_tracker.classifier import LLMClient, classify_email
 from job_tracker.clock import local_today
 from job_tracker.config import Settings
 from job_tracker.constants import LOGIC_VERSION
+from job_tracker.errors import JobTrackerError
 from job_tracker.filters import build_search_query
 from job_tracker.followups import (
     DraftText,
@@ -37,6 +38,7 @@ class SyncStats:
     cached: int = 0
     classified_rules: int = 0
     classified_llm: int = 0
+    classified_fallback: int = 0
     dropped_without_company: int = 0
     applications: int = 0
 
@@ -122,11 +124,33 @@ def _classify_one(
     if result is None:
         stats.excluded += 1
         return
-    if result.method == "rules":
+    _count_method(stats, result.method)
+    pairs.append((email, result))
+
+
+def _count_method(stats: SyncStats, method: str) -> None:
+    if method == "rules":
         stats.classified_rules += 1
+    elif method == "fallback":
+        stats.classified_fallback += 1
     else:
         stats.classified_llm += 1
-    pairs.append((email, result))
+
+
+def note_fallback_streak(method: str, *, limit: int, streak: list[int]) -> None:
+    """Raise after ``limit`` model fallbacks in a row. A real label resets the streak."""
+    if method == "fallback":
+        streak[0] += 1
+        if limit > 0 and streak[0] >= limit:
+            raise JobTrackerError(
+                f"Claude returned no tool call for {streak[0]} emails in a row. "
+                "The run stopped so those labels are not cached. "
+                "They will be sent to Claude again on the next run. "
+                "Partial sheet progress was kept. "
+                "Set FALLBACK_ABORT_AFTER to change this limit."
+            )
+        return
+    streak[0] = 0
 
 
 def _write_progress(
@@ -175,10 +199,7 @@ def build_sheet_update(
         if result is None:
             stats.excluded += 1
             continue
-        if result.method == "rules":
-            stats.classified_rules += 1
-        else:
-            stats.classified_llm += 1
+        _count_method(stats, result.method)
         classified.append((email, result))
 
     pairs = [(email, result) for email, result in classified if result is not None]
@@ -326,12 +347,14 @@ def _run(
         pairs: list[tuple[EmailMessage, object]] = []
         stats = SyncStats()
         existing = sheets.read_rows()
+        fallback_streak = [0]
 
         def consider(email: EmailMessage, from_cache: bool) -> None:
             if from_cache:
                 stats.messages_cached += 1
             else:
                 stats.messages_fetched += 1
+            before = len(pairs)
             _classify_one(
                 email,
                 pairs,
@@ -339,6 +362,13 @@ def _run(
                 store=store,
                 llm=llm,
                 owner_email=settings.owner_email,
+            )
+            if len(pairs) == before:
+                return
+            note_fallback_streak(
+                pairs[-1][1].method,
+                limit=settings.fallback_abort_after,
+                streak=fallback_streak,
             )
 
         try:

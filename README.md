@@ -61,7 +61,7 @@ pip install -e ".[dev]"
 
 ### 3. Anthropic
 
-Create an API key in the Anthropic console. Classifications and follow-up drafts use it. The default model is `claude-sonnet-5-5`. `claude-sonnet-4-5` was retired on 2026-11-30. Set `ANTHROPIC_MODEL` to change it. See the [models overview](https://platform.claude.com/docs/en/models/overview) and [deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations).
+Create an API key in the Anthropic console. Classifications and follow-up drafts use it. The default model is `claude-sonnet-5-5`. `claude-sonnet-4-5` was retired on 2026-11-30. Set `ANTHROPIC_MODEL` to change it. If Claude twice returns no tool call, that email is labeled from the body and not cached. `FALLBACK_ABORT_AFTER` (default 3) stops the run after that many of those emails in a row. See the [models overview](https://platform.claude.com/docs/en/models/overview) and [deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations).
 
 ### 4. Environment
 

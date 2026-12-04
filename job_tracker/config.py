@@ -67,6 +67,7 @@ class Settings(BaseModel):
     gmail_rate_limit_wait_seconds: float = 60.0
     gmail_rate_limit_attempts: int = 20
     gmail_rate_limit_budget_seconds: float = 3600.0
+    fallback_abort_after: int = 3
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -91,6 +92,7 @@ class Settings(BaseModel):
             gmail_rate_limit_wait_seconds=_env_float("GMAIL_RATE_LIMIT_WAIT_SECONDS", 60.0),
             gmail_rate_limit_attempts=_env_int("GMAIL_RATE_LIMIT_ATTEMPTS", 20),
             gmail_rate_limit_budget_seconds=_env_float("GMAIL_RATE_LIMIT_BUDGET_SECONDS", 3600.0),
+            fallback_abort_after=_env_int("FALLBACK_ABORT_AFTER", 3),
         )
 
     def require_google_files(self) -> None:

@@ -34,7 +34,7 @@ class Classification(BaseModel):
     status: Status
     confidence: float = 0.0
     reason: str
-    method: Literal["rules", "llm"]
+    method: Literal["rules", "llm", "fallback"]
     source: str = "Email"
 
 

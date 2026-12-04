@@ -239,7 +239,7 @@ def rules_fallback(email: EmailMessage, hints: RuleHints) -> Classification:
         status=status,
         confidence=0.55,
         reason=reason,
-        method="rules",
+        method="fallback",
         source=hints.source or "Email",
     )
 
@@ -299,7 +299,8 @@ def classify_email(
         result = decision.classification
     else:
         result = apply_body_guard(email, llm.classify(email, decision.hints))
-    store.save_classification(email.id, result, LOGIC_VERSION)
+    if result.method != "fallback":
+        store.save_classification(email.id, result, LOGIC_VERSION)
     return result
 
 

@@ -116,7 +116,7 @@ def test_two_missing_tool_calls_fall_back_to_the_body_status():
         body="We regret to inform you that the position has been filled.",
     )
     result = AnthropicClassifier(_client(handler), DEFAULT_ANTHROPIC_MODEL).classify(email, RuleHints())
-    assert result.method == "rules"
+    assert result.method == "fallback"
     assert result.status == Status.REJECTED
 
 
