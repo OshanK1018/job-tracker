@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -48,33 +49,104 @@ def resolve_since(store: Store, today: date, initial_days: int, overlap_days: in
 
 
 def load_messages(gmail: GmailClient, store: Store, query: str) -> tuple[list[EmailMessage], int, int]:
-    """Fetch mail, writing each body to sqlite before the next one is requested.
+    """Fetch mail, writing each body to sqlite before the next one is requested."""
+    ordered: list[EmailMessage] = []
+    cached = 0
+    fetched = 0
 
-    A rerun uses the saved body and does not call Gmail get again. Classifications
-    are stored separately, one message at a time, inside ``classify_email``.
+    def consider(message: EmailMessage, from_cache: bool) -> None:
+        nonlocal cached, fetched
+        if from_cache:
+            cached += 1
+        else:
+            fetched += 1
+        ordered.append(message)
+
+    collect_messages(gmail, store, query, consider)
+    return ordered, cached, fetched
+
+
+def collect_messages(
+    gmail: GmailClient,
+    store: Store,
+    query: str,
+    consider: Callable[[EmailMessage, bool], None],
+) -> None:
+    """Cached messages are handed off before any new Gmail get.
+
+    ``consider`` runs as soon as a body is available, including after a later
+    get fails. Classifications can commit before the fetch gives up.
     """
     if not hasattr(gmail, "list_message_refs"):
-        messages = gmail.search(query)
-        for message in messages:
+        for message in gmail.search(query):
             store.save_message(message)
-        return messages, 0, len(messages)
+            consider(message, False)
+        return
 
     refs = gmail.list_message_refs(query)
-    by_id: dict[str, EmailMessage] = {}
     missing: list[str] = []
-    cached = 0
     for ref in refs:
         hit = store.get_message(ref["id"])
         if hit is not None:
-            by_id[ref["id"]] = hit
-            cached += 1
+            consider(hit, True)
         else:
             missing.append(ref["id"])
-    fetched = gmail.get_messages(missing, on_message=store.save_message)
-    for message in fetched:
-        by_id[message.id] = message
-    ordered = [by_id[ref["id"]] for ref in refs if ref["id"] in by_id]
-    return ordered, cached, len(fetched)
+
+    def on_message(message: EmailMessage) -> None:
+        store.save_message(message)
+        consider(message, False)
+
+    gmail.get_messages(missing, on_message=on_message)
+
+
+def _classify_one(
+    email: EmailMessage,
+    pairs: list[tuple[EmailMessage, object]],
+    stats: SyncStats,
+    *,
+    store: Store,
+    llm: LLMClient,
+    owner_email: str,
+) -> None:
+    stats.fetched += 1
+    cached = store.get_classification(email.id, LOGIC_VERSION)
+    if cached is not None:
+        stats.cached += 1
+        pairs.append((email, cached))
+        return
+    decision = route_email(email, owner_email)
+    if decision.action == "skip":
+        stats.excluded += 1
+        return
+    result = classify_email(email, store=store, llm=llm, owner_email=owner_email)
+    if result is None:
+        stats.excluded += 1
+        return
+    if result.method == "rules":
+        stats.classified_rules += 1
+    else:
+        stats.classified_llm += 1
+    pairs.append((email, result))
+
+
+def _write_progress(
+    sheets,
+    pairs,
+    existing,
+    stats: SyncStats,
+    today: date,
+    quiet_days: int,
+    store: Store,
+) -> None:
+    classified = [(email, result) for email, result in pairs if result is not None]
+    missing_company = [result for _email, result in classified if not (result.company or "").strip()]
+    stats.dropped_without_company = len(missing_company)
+    applications = merge_applications(classified)  # type: ignore[arg-type]
+    stats.applications = len(applications)
+    for app in applications:
+        if app.contact_email:
+            store.save_contact(app.key, app.contact_email)
+    sheets.write_rows(merge_sheet_rows(existing, applications, today, quiet_days))
 
 
 def build_sheet_update(
@@ -251,19 +323,30 @@ def _run(
         sheets = sheets or build_sheets_client(settings)
         llm = llm or build_llm(settings)
         sheets.ensure_tab()
-        messages, cached_count, fetched_count = load_messages(gmail, store, build_search_query(since))
-        updated, stats = build_sheet_update(
-            messages,
-            sheets.read_rows(),
-            store=store,
-            llm=llm,
-            today=today,
-            owner_email=settings.owner_email,
-            quiet_days=settings.followup_quiet_days,
-        )
-        stats.messages_cached = cached_count
-        stats.messages_fetched = fetched_count
-        sheets.write_rows(updated)
+        pairs: list[tuple[EmailMessage, object]] = []
+        stats = SyncStats()
+        existing = sheets.read_rows()
+
+        def consider(email: EmailMessage, from_cache: bool) -> None:
+            if from_cache:
+                stats.messages_cached += 1
+            else:
+                stats.messages_fetched += 1
+            _classify_one(
+                email,
+                pairs,
+                stats,
+                store=store,
+                llm=llm,
+                owner_email=settings.owner_email,
+            )
+
+        try:
+            collect_messages(gmail, store, build_search_query(since), consider)
+        except Exception:
+            _write_progress(sheets, pairs, existing, stats, today, settings.followup_quiet_days, store)
+            raise
+        _write_progress(sheets, pairs, existing, stats, today, settings.followup_quiet_days, store)
         store.set_meta("last_sync", today.isoformat())
         return stats
     finally:

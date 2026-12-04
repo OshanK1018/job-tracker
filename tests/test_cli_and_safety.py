@@ -65,6 +65,12 @@ def test_gitignore_and_env_example():
             "SHEET_TAB",
             "DATABASE_PATH",
             "TRACKER_TIMEZONE",
+            "GMAIL_BATCH_SIZE",
+            "GMAIL_BATCH_PAUSE_SECONDS",
+            "GMAIL_GET_PAUSE_SECONDS",
+            "GMAIL_RATE_LIMIT_WAIT_SECONDS",
+            "GMAIL_RATE_LIMIT_ATTEMPTS",
+            "GMAIL_RATE_LIMIT_BUDGET_SECONDS",
         }
         if key in allowed:
             continue

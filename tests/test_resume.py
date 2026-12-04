@@ -1,6 +1,11 @@
+import sqlite3
+from datetime import date
+
+from googleapiclient.errors import HttpError
+from job_tracker.config import Settings
 from job_tracker.constants import LOGIC_VERSION
 from job_tracker.models import Classification, Status
-from job_tracker.pipeline import build_sheet_update, load_messages
+from job_tracker.pipeline import build_sheet_update, load_messages, run_backfill
 from job_tracker.store import Store
 
 from helpers import message
@@ -109,4 +114,114 @@ def test_rerun_skips_messages_already_written_to_sqlite(tmp_path):
     assert cached == 1
     assert fetched == 1
     assert gmail.gets == ["m2"]
+    store.close()
+
+
+def test_stale_fetch_cache_version_is_ignored(tmp_path):
+    store = Store(tmp_path / "cache.sqlite")
+    email = message(id="m1", body="We received your application.")
+    store.save_message(email, cache_version="0")
+    assert store.get_message("m1") is None
+    store.save_message(email)
+    loaded = store.get_message("m1")
+    assert loaded is not None
+    assert loaded.id == "m1"
+    store.close()
+
+
+def test_rows_saved_before_cache_version_column_still_load(tmp_path):
+    path = tmp_path / "old.sqlite"
+    email = message(id="old", body="We received your application.")
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """
+        CREATE TABLE fetched_messages (
+            message_id TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            fetched_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO fetched_messages VALUES (?, ?, ?)",
+        (email.id, email.model_dump_json(), "2026-12-01T00:00:00+00:00"),
+    )
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    loaded = store.get_message("old")
+    assert loaded is not None
+    assert loaded.id == "old"
+    store.close()
+
+
+def _quota() -> HttpError:
+    class _Resp:
+        status = 403
+        reason = "Forbidden"
+
+    return HttpError(
+        _Resp(),
+        b"Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user'",
+    )
+
+
+class _Sheets:
+    def __init__(self):
+        self.rows: list[list[str]] = []
+        self.writes = 0
+
+    def ensure_tab(self):
+        return None
+
+    def read_rows(self):
+        return []
+
+    def write_rows(self, rows):
+        self.writes += 1
+        self.rows = rows
+
+
+class _StopAfterCache:
+    def list_message_refs(self, query):
+        return [
+            {"id": "cached-1", "threadId": "t-cached"},
+            {"id": "new-1", "threadId": "t-new"},
+        ]
+
+    def get_messages(self, message_ids, on_message=None, message_format="full"):
+        raise _quota()
+
+
+def test_cached_messages_are_classified_before_a_quota_failure(tmp_path):
+    store = Store(tmp_path / "mail.sqlite")
+    cached = message(
+        id="cached-1",
+        thread_id="t-cached",
+        from_addr="no-reply@ziprecruiter.com",
+        subject='Your "Web Developer" application is complete',
+        body="Your application at Northwind Labs! is on its way.",
+    )
+    store.save_message(cached)
+    sheets = _Sheets()
+    try:
+        run_backfill(
+            Settings(),
+            date(2026, 10, 20),
+            today=date(2026, 12, 4),
+            gmail=_StopAfterCache(),
+            sheets=sheets,
+            llm=_CrashOnSecond(),
+            store=store,
+        )
+    except HttpError:
+        pass
+    else:
+        raise AssertionError("the new fetch should still fail")
+    assert sheets.writes == 1
+    assert any(row and row[0] == "Northwind Labs" for row in sheets.rows)
+    saved = store.get_classification("cached-1", LOGIC_VERSION)
+    assert saved is not None
+    assert saved.status == Status.APPLIED
+    assert store.get_meta("last_sync") is None
     store.close()

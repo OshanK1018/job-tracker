@@ -2,6 +2,7 @@ import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from job_tracker.constants import FETCH_CACHE_VERSION
 from job_tracker.models import Classification, EmailMessage
 
 
@@ -54,27 +55,38 @@ class Store:
             """
         )
         self._conn.commit()
+        self._migrate_fetch_cache()
+
+    def _migrate_fetch_cache(self) -> None:
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(fetched_messages)")}
+        if "cache_version" not in columns:
+            self._conn.execute(
+                "ALTER TABLE fetched_messages ADD COLUMN cache_version TEXT NOT NULL DEFAULT '1'"
+            )
+        self._conn.commit()
 
     def get_message(self, message_id: str) -> EmailMessage | None:
         row = self._conn.execute(
-            "SELECT payload FROM fetched_messages WHERE message_id = ?",
+            "SELECT payload, cache_version FROM fetched_messages WHERE message_id = ?",
             (message_id,),
         ).fetchone()
-        if row is None:
+        if row is None or row["cache_version"] != FETCH_CACHE_VERSION:
             return None
         return EmailMessage.model_validate_json(row["payload"])
 
-    def save_message(self, email: EmailMessage) -> None:
+    def save_message(self, email: EmailMessage, *, cache_version: str | None = None) -> None:
         """Persist one fetched message immediately so a later crash can resume."""
+        version = FETCH_CACHE_VERSION if cache_version is None else cache_version
         self._conn.execute(
             """
-            INSERT INTO fetched_messages (message_id, payload, fetched_at)
-            VALUES (?, ?, ?)
+            INSERT INTO fetched_messages (message_id, payload, fetched_at, cache_version)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 payload = excluded.payload,
-                fetched_at = excluded.fetched_at
+                fetched_at = excluded.fetched_at,
+                cache_version = excluded.cache_version
             """,
-            (email.id, email.model_dump_json(), datetime.now(UTC).isoformat()),
+            (email.id, email.model_dump_json(), datetime.now(UTC).isoformat(), version),
         )
         self._conn.commit()
 

@@ -22,61 +22,106 @@ def render_raw_message(*, to: str, subject: str, body: str) -> str:
     return base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
 
 
-_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
-_RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"}
+_SERVER_STATUSES = {500, 502, 503, 504}
+_RATE_LIMIT_REASONS = {"ratelimitexceeded", "userratelimitexceeded", "quotaexceeded"}
+_RATE_LIMIT_TEXT = (
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "quotaexceeded",
+    "quota exceeded",
+    "rate limit",
+    "too many requests",
+    "total query cost",
+    "units per minute",
+)
 
 
-def is_retryable_google_error(exc: BaseException) -> bool:
-    """403 rate limits, 429, and 5xx are retried. Other 403s are not."""
+def http_status(exc: BaseException) -> int | None:
     status = getattr(getattr(exc, "resp", None), "status", None)
     try:
-        status = int(status)
+        return int(status)
     except (TypeError, ValueError):
-        return False
-    if status in _RETRYABLE_STATUSES:
+        return None
+
+
+def google_error_text(exc: BaseException) -> str:
+    """Join every place Gmail stashes a quota reason, including batch callbacks."""
+    parts = [str(exc)]
+    content = getattr(exc, "content", b"") or b""
+    if isinstance(content, bytes):
+        parts.append(content.decode(errors="ignore"))
+    elif isinstance(content, str):
+        parts.append(content)
+    details = getattr(exc, "error_details", None)
+    if details:
+        parts.append(str(details))
+    reason = getattr(getattr(exc, "resp", None), "reason", None)
+    if reason:
+        parts.append(str(reason))
+    try:
+        payload = json.loads(content.decode() if isinstance(content, bytes) else content or "{}")
+    except (UnicodeError, json.JSONDecodeError, AttributeError):
+        payload = {}
+    if isinstance(payload, dict):
+        error = payload.get("error") or {}
+        if isinstance(error, dict):
+            parts.append(str(error.get("message") or ""))
+            parts.append(str(error.get("status") or ""))
+            for item in error.get("errors") or []:
+                if isinstance(item, dict):
+                    parts.append(str(item.get("reason") or ""))
+                    parts.append(str(item.get("message") or ""))
+    return "\n".join(parts).lower()
+
+
+def is_rate_limit_error(exc: BaseException) -> bool:
+    status = http_status(exc)
+    if status == 429:
         return True
     if status != 403:
         return False
-    reason = _google_error_reason(exc)
-    return reason in _RATE_LIMIT_REASONS
+    text = google_error_text(exc)
+    compact = text.replace(" ", "").replace("_", "")
+    if any(reason in compact for reason in _RATE_LIMIT_REASONS):
+        return True
+    return any(marker in text for marker in _RATE_LIMIT_TEXT)
 
 
-def _google_error_reason(exc: BaseException) -> str:
-    content = getattr(exc, "content", b"") or b""
-    if isinstance(content, str):
-        content = content.encode()
-    try:
-        payload = json.loads(content.decode())
-    except (UnicodeError, json.JSONDecodeError):
-        return ""
-    errors = (payload.get("error") or {}).get("errors") or []
-    if errors and isinstance(errors[0], dict):
-        return str(errors[0].get("reason") or "")
-    return ""
+def is_retryable_google_error(exc: BaseException) -> bool:
+    """Rate-limit 403s, every 429, and 5xx. Auth 403s fail immediately."""
+    status = http_status(exc)
+    if status in _SERVER_STATUSES or status == 429:
+        return True
+    return is_rate_limit_error(exc)
 
 
-def execute_with_retry(
-    build_request: Callable[[], object],
-    *,
-    sleep: Callable[[float], None],
-    attempts: int = 6,
-    base_delay: float = 1.0,
-):
-    """Call execute(num_retries=...) and back off on rate limits and 5xx."""
-    delay = base_delay
-    for attempt in range(attempts):
-        try:
-            request = build_request()
+def retry_after_seconds(exc: BaseException) -> float | None:
+    resp = getattr(exc, "resp", None)
+    if resp is None:
+        return None
+    headers: list[dict] = []
+    if isinstance(resp, dict):
+        headers.append(resp)
+    for attr in ("headers",):
+        value = getattr(resp, attr, None)
+        if isinstance(value, dict):
+            headers.append(value)
+    for header in headers:
+        for key, value in header.items():
+            if str(key).lower() != "retry-after":
+                continue
             try:
-                return request.execute(num_retries=3)
-            except TypeError:
-                return request.execute()
-        except Exception as exc:
-            if not is_retryable_google_error(exc) or attempt == attempts - 1:
-                raise
-            sleep(delay)
-            delay = min(delay * 2, 60)
-    raise RuntimeError("retry loop exited without a result")
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def rate_limit_delay(exc: BaseException, *, minimum: float) -> float:
+    hinted = retry_after_seconds(exc)
+    if hinted is None:
+        return minimum
+    return max(minimum, hinted)
 
 
 class GmailClient:
@@ -87,15 +132,31 @@ class GmailClient:
         service: object,
         *,
         sleep: Callable[[float], None] = time.sleep,
-        throttle_seconds: float = 0.2,
-        batch_size: int = 25,
-        max_attempts: int = 6,
+        now: Callable[[], float] = time.monotonic,
+        batch_size: int = 10,
+        batch_pause_seconds: float = 1.0,
+        get_pause_seconds: float = 0.25,
+        rate_limit_wait_seconds: float = 60.0,
+        max_rate_limit_attempts: int = 20,
+        rate_limit_budget_seconds: float = 3600.0,
+        throttle_seconds: float | None = None,
+        max_attempts: int | None = None,
     ):
         self._service = service
         self._sleep = sleep
-        self._throttle_seconds = throttle_seconds
+        self._now = now
+        self._started = now()
         self._batch_size = batch_size
-        self._max_attempts = max_attempts
+        self._batch_pause_seconds = batch_pause_seconds
+        self._get_pause_seconds = get_pause_seconds
+        if throttle_seconds is not None:
+            self._batch_pause_seconds = throttle_seconds
+            self._get_pause_seconds = throttle_seconds
+        self._rate_limit_wait = max(60.0, rate_limit_wait_seconds)
+        self._max_rate_limit_attempts = max_attempts if max_attempts is not None else max_rate_limit_attempts
+        self._rate_limit_budget = rate_limit_budget_seconds
+        self._rate_limit_hits = 0
+        self._server_hits = 0
 
     def search(self, query: str) -> list[EmailMessage]:
         refs = self.list_message_refs(query)
@@ -113,85 +174,113 @@ class GmailClient:
                     kwargs["pageToken"] = token
                 return self._service.users().messages().list(**kwargs)
 
-            listed = execute_with_retry(build, sleep=self._sleep, attempts=self._max_attempts)
+            listed = self._execute(build)
             for item in listed.get("messages", []):
                 refs.append({"id": item["id"], "threadId": item.get("threadId", "")})
             page_token = listed.get("nextPageToken")
             if not page_token:
                 return refs
-            if self._throttle_seconds:
-                self._sleep(self._throttle_seconds)
+            if self._batch_pause_seconds:
+                self._sleep(self._batch_pause_seconds)
 
     def get_messages(
         self,
         message_ids: list[str],
         on_message: Callable[[EmailMessage], None] | None = None,
+        message_format: str = "full",
     ) -> list[EmailMessage]:
         found: dict[str, EmailMessage] = {}
         pending = list(dict.fromkeys(message_ids))
-        attempts: dict[str, int] = {}
         while pending:
             chunk = pending[: self._batch_size]
             rest = pending[self._batch_size :]
-            delivered, failed = self._fetch_chunk(chunk, on_message)
+            delivered, failed = self._fetch_chunk(chunk, on_message, message_format)
             for message in delivered:
                 found[message.id] = message
-            retry: list[str] = []
-            worst = 0
-            for message_id, exc in failed:
+            if not failed:
+                pending = rest
+                if pending and self._pause_between_chunks():
+                    self._sleep(self._pause_between_chunks())
+                continue
+            for _message_id, exc in failed:
                 if not is_retryable_google_error(exc):
                     raise exc
-                attempts[message_id] = attempts.get(message_id, 0) + 1
-                worst = max(worst, attempts[message_id])
-                if attempts[message_id] >= self._max_attempts:
-                    raise exc
-                retry.append(message_id)
-            if retry:
-                self._sleep(min(2 ** (worst - 1), 60))
-                pending = retry + rest
-                continue
-            pending = rest
-            if pending and self._throttle_seconds:
-                self._sleep(self._throttle_seconds)
+            self._wait_for_retry(failed)
+            pending = [message_id for message_id, _exc in failed] + rest
         return [found[message_id] for message_id in message_ids if message_id in found]
+
+    def _pause_between_chunks(self) -> float:
+        if getattr(self._service, "new_batch_http_request", None):
+            return self._batch_pause_seconds
+        return self._get_pause_seconds
+
+    def _execute(self, build_request: Callable[[], object]):
+        while True:
+            try:
+                return build_request().execute(num_retries=3)
+            except Exception as exc:
+                if not is_retryable_google_error(exc):
+                    raise
+                self._wait_for_retry([("", exc)])
+
+    def _wait_for_retry(self, failed: list[tuple[str, Exception]]) -> None:
+        rate_limits = [exc for _mid, exc in failed if is_rate_limit_error(exc)]
+        if rate_limits:
+            self._rate_limit_hits += 1
+            if self._rate_limit_hits > self._max_rate_limit_attempts:
+                raise rate_limits[0]
+            delay = max(rate_limit_delay(exc, minimum=self._rate_limit_wait) for exc in rate_limits)
+            if self._now() + delay - self._started > self._rate_limit_budget:
+                raise rate_limits[0]
+            self._sleep(delay)
+            return
+        self._server_hits += 1
+        if self._server_hits > 5:
+            raise failed[0][1]
+        self._sleep(min(float(2 ** (self._server_hits - 1)), 30.0))
 
     def _fetch_chunk(
         self,
         message_ids: list[str],
         on_message: Callable[[EmailMessage], None] | None,
+        message_format: str,
     ) -> tuple[list[EmailMessage], list[tuple[str, Exception]]]:
         factory = getattr(self._service, "new_batch_http_request", None)
         if factory is None:
-            return self._fetch_sequential(message_ids, on_message)
-        return self._fetch_batch(message_ids, factory, on_message)
+            return self._fetch_sequential(message_ids, on_message, message_format)
+        return self._fetch_batch(message_ids, factory, on_message, message_format)
 
     def _fetch_sequential(
         self,
         message_ids: list[str],
         on_message: Callable[[EmailMessage], None] | None,
+        message_format: str,
     ) -> tuple[list[EmailMessage], list[tuple[str, Exception]]]:
         delivered: list[EmailMessage] = []
         failed: list[tuple[str, Exception]] = []
         for index, message_id in enumerate(message_ids):
             try:
-                payload = execute_with_retry(
+                payload = self._execute(
                     lambda message_id=message_id: (
-                        self._service.users().messages().get(userId="me", id=message_id, format="full")
-                    ),
-                    sleep=self._sleep,
-                    attempts=1,
+                        self._service.users()
+                        .messages()
+                        .get(userId="me", id=message_id, format=message_format)
+                    )
                 )
             except Exception as exc:
                 if not is_retryable_google_error(exc):
                     raise
                 failed.append((message_id, exc))
+                if is_rate_limit_error(exc):
+                    failed.extend((rest, exc) for rest in message_ids[index + 1 :])
+                    break
                 continue
             message = parse_gmail_message(payload)
             delivered.append(message)
             if on_message is not None:
                 on_message(message)
-            if self._throttle_seconds and index < len(message_ids) - 1:
-                self._sleep(self._throttle_seconds)
+            if self._get_pause_seconds and index < len(message_ids) - 1:
+                self._sleep(self._get_pause_seconds)
         return delivered, failed
 
     def _fetch_batch(
@@ -199,6 +288,7 @@ class GmailClient:
         message_ids: list[str],
         factory,
         on_message: Callable[[EmailMessage], None] | None,
+        message_format: str,
     ) -> tuple[list[EmailMessage], list[tuple[str, Exception]]]:
         delivered: list[EmailMessage] = []
         failed: list[tuple[str, Exception]] = []
@@ -215,14 +305,11 @@ class GmailClient:
         batch = factory(callback=callback)
         for message_id in message_ids:
             batch.add(
-                self._service.users().messages().get(userId="me", id=message_id, format="full"),
+                self._service.users().messages().get(userId="me", id=message_id, format=message_format),
                 request_id=message_id,
             )
         try:
-            try:
-                batch.execute(num_retries=3)
-            except TypeError:
-                batch.execute()
+            batch.execute()
         except Exception as exc:
             if not is_retryable_google_error(exc):
                 raise
@@ -306,7 +393,15 @@ def build_gmail_client(settings: Settings) -> GmailClient:
     from googleapiclient.discovery import build
 
     service = build("gmail", "v1", credentials=load_credentials(settings), cache_discovery=False)
-    return GmailClient(service)
+    return GmailClient(
+        service,
+        batch_size=settings.gmail_batch_size,
+        batch_pause_seconds=settings.gmail_batch_pause_seconds,
+        get_pause_seconds=settings.gmail_get_pause_seconds,
+        rate_limit_wait_seconds=settings.gmail_rate_limit_wait_seconds,
+        max_rate_limit_attempts=settings.gmail_rate_limit_attempts,
+        rate_limit_budget_seconds=settings.gmail_rate_limit_budget_seconds,
+    )
 
 
 def build_sheets_client(settings: Settings) -> SheetsClient:

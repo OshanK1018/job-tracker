@@ -19,6 +19,7 @@ This repo is public. It does not contain API keys, OAuth secrets, tokens, or rea
 - Google has no drafts-only scope. `gmail.compose` is what the drafts API requires, and the consent screen may mention sending. This program never calls send, trash, modify, or delete. The only write is `drafts.create`.
 - Mail bodies are sent to Anthropic only when a message is not handled by the local rules, and only the first 4,000 characters. Results are cached in local sqlite by Gmail message id so a rerun does not classify the same message again.
 - `.env`, `token*.json`, `credentials*.json`, `data/`, and `*.csv` are gitignored. Do not publish the spreadsheet.
+- `data/job_tracker.sqlite` stores full email bodies and classifications on this machine so a backfill can resume. It is gitignored. Do not commit it or copy it anywhere public. Bump `FETCH_CACHE_VERSION` in `job_tracker/constants.py` when the Gmail parser changes; cached bodies from an older version are downloaded again.
 - GitHub Actions logs for a public repo are public. `followups` prints only counts when `CI` or `GITHUB_ACTIONS` is set, and when you pass `--quiet`. The daily workflow passes `--quiet`. Do not log subjects, bodies, addresses, company names, roles, or draft text.
 
 ## Setup
@@ -106,7 +107,7 @@ Sheet columns:
 
 `Days since last update` and `Follow-up due` refresh when sync runs. Status is rewritten from mail. Notes are kept.
 
-If Gmail returns `403 rateLimitExceeded`, `429`, or a 5xx, the client waits and retries. Each message body is written to the local sqlite cache as soon as it arrives, and each classification is written as soon as it is made. Run the same command again after a crash: saved messages are not downloaded again, and saved classifications are not sent to the model again.
+Gmail `messages.get format=full` costs 5 quota units. The client fetches in batches of 10 (`GMAIL_BATCH_SIZE`) with a 1 second pause (`GMAIL_BATCH_PAUSE_SECONDS`). A per-minute quota error waits at least 60 seconds (`GMAIL_RATE_LIMIT_WAIT_SECONDS`, or `Retry-After` if that is longer) and tries up to 20 times within about 60 minutes. Messages already in `data/job_tracker.sqlite` are classified before new fetches, and each new body is classified as soon as it is saved. A later quota error still writes the sheet from that progress. Run the same command again to continue: saved messages are not downloaded again, and saved classifications are not sent to the model again.
 
 ## Architecture
 
