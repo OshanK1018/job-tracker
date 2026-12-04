@@ -5,6 +5,12 @@ from pydantic import BaseModel
 
 from job_tracker.errors import JobTrackerError
 
+# claude-sonnet-4-5 was retired on 2026-11-30. The replacement is Claude Sonnet 5.5.
+# https://platform.claude.com/docs/en/models/overview
+# https://platform.claude.com/docs/en/about-claude/model-deprecations
+# https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+
 
 def load_dotenv_file(path: Path = Path(".env")) -> None:
     """Load KEY=VALUE lines. Existing environment variables win."""
@@ -43,7 +49,7 @@ def _env_float(name: str, default: float) -> float:
 
 class Settings(BaseModel):
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-5"
+    anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
     google_credentials_path: Path = Path("credentials.json")
     google_token_path: Path = Path("token.json")
     sheet_id: str = ""
@@ -67,7 +73,7 @@ class Settings(BaseModel):
         load_dotenv_file(Path(".env"))
         return cls(
             anthropic_api_key=_env("ANTHROPIC_API_KEY"),
-            anthropic_model=_env("ANTHROPIC_MODEL", "claude-sonnet-4-5") or "claude-sonnet-4-5",
+            anthropic_model=_env("ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL) or DEFAULT_ANTHROPIC_MODEL,
             google_credentials_path=Path(_env("GOOGLE_CREDENTIALS_PATH", "credentials.json")),
             google_token_path=Path(_env("GOOGLE_TOKEN_PATH", "token.json")),
             sheet_id=_env("SHEET_ID"),

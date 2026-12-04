@@ -198,6 +198,8 @@ class GmailClient:
             for message in delivered:
                 found[message.id] = message
             if not failed:
+                self._rate_limit_hits = 0
+                self._server_hits = 0
                 pending = rest
                 if pending and self._pause_between_chunks():
                     self._sleep(self._pause_between_chunks())

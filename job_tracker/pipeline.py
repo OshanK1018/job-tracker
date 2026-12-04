@@ -343,8 +343,14 @@ def _run(
 
         try:
             collect_messages(gmail, store, build_search_query(since), consider)
-        except Exception:
-            _write_progress(sheets, pairs, existing, stats, today, settings.followup_quiet_days, store)
+        except Exception as fetch_error:
+            try:
+                _write_progress(sheets, pairs, existing, stats, today, settings.followup_quiet_days, store)
+            except Exception as write_error:
+                fetch_error.add_note(
+                    "Saving partial progress to the sheet also failed: "
+                    f"{type(write_error).__name__}: {write_error}"
+                )
             raise
         _write_progress(sheets, pairs, existing, stats, today, settings.followup_quiet_days, store)
         store.set_meta("last_sync", today.isoformat())
