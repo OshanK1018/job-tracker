@@ -75,25 +75,15 @@ def test_gitignore_and_env_example():
 
 
 def test_repo_has_no_secret_material():
-    banned = ("sk-ant" + "-", "BEGIN PRIVATE " + "KEY", "xoxb" + "-", "ya29" + ".")
-    skipped = {
-        ".git",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".pytest_cache",
-        ".ruff_cache",
-        "dist",
-        "build",
-    }
-    for path in ROOT.rglob("*"):
-        if not path.is_file() or path.suffix in {".png", ".pyc"}:
-            continue
-        if skipped.intersection(path.parts) or path.name == "uv.lock":
-            continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        for marker in banned:
-            assert marker not in text, path
+    from secret_scan import scan_secrets
+
+    found = scan_secrets(ROOT)
+    for item in found:
+        path, _sep, line = item.rpartition(":")
+        assert path
+        assert line.isdigit()
+        assert "\n" not in item
+    assert found == []
 
 
 def test_dotenv_does_not_override_existing_variables(tmp_path, monkeypatch):

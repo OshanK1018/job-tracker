@@ -2,7 +2,7 @@ import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from job_tracker.models import Classification
+from job_tracker.models import Classification, EmailMessage
 
 
 class Store:
@@ -46,7 +46,35 @@ class Store:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS fetched_messages (
+                message_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
             """
+        )
+        self._conn.commit()
+
+    def get_message(self, message_id: str) -> EmailMessage | None:
+        row = self._conn.execute(
+            "SELECT payload FROM fetched_messages WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return EmailMessage.model_validate_json(row["payload"])
+
+    def save_message(self, email: EmailMessage) -> None:
+        """Persist one fetched message immediately so a later crash can resume."""
+        self._conn.execute(
+            """
+            INSERT INTO fetched_messages (message_id, payload, fetched_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                payload = excluded.payload,
+                fetched_at = excluded.fetched_at
+            """,
+            (email.id, email.model_dump_json(), datetime.now(UTC).isoformat()),
         )
         self._conn.commit()
 

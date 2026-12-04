@@ -141,10 +141,11 @@ class AnthropicClassifier:
         self._model = model
 
     def classify(self, email: EmailMessage, hints: RuleHints) -> Classification:
+        # Messages.create() rejects temperature, top_p, and top_k (TypeError).
+        # Current models do not use those sampling parameters. Do not add them back.
         message = self._client.messages.create(
             model=self._model,
             max_tokens=400,
-            temperature=0,
             system=SYSTEM_PROMPT,
             tools=[CLASSIFY_TOOL],
             tool_choice={"type": "tool", "name": "record_classification"},
@@ -160,7 +161,6 @@ class AnthropicClassifier:
         message = self._client.messages.create(
             model=self._model,
             max_tokens=400,
-            temperature=0.2,
             tools=[FOLLOWUP_TOOL],
             tool_choice={"type": "tool", "name": "record_followup"},
             messages=[{"role": "user", "content": prompt}],
