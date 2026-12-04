@@ -1,7 +1,12 @@
 import base64
 
 from googleapiclient.errors import HttpError
-from job_tracker.google_io import GmailClient, is_retryable_google_error
+from job_tracker.google_io import (
+    GmailClient,
+    is_rate_limit_error,
+    is_retryable_google_error,
+    rate_limit_delay,
+)
 
 
 def _encoded(text: str) -> str:
@@ -24,9 +29,11 @@ def _payload(message_id: str) -> dict:
     }
 
 
-class _Resp:
-    status = 403
-    reason = "Forbidden"
+class _Resp(dict):
+    def __init__(self):
+        super().__init__()
+        self.status = 403
+        self.reason = "Forbidden"
 
 
 def _http_error(status: int, reason: str) -> HttpError:
@@ -101,7 +108,7 @@ def test_rate_limit_on_get_retries_with_backoff_and_num_retries():
     assert [email.id for email in found] == ["m1"]
     assert getter.calls == 3
     assert getter.saw_num_retries == 3
-    assert delays == [1, 2]
+    assert delays == [60, 60]
 
 
 def test_non_rate_limit_403_is_not_retried():
@@ -128,7 +135,7 @@ def test_list_retries_429():
     refs = client.list_message_refs("q")
     assert refs == [{"id": "m1", "threadId": "t1"}]
     assert listing.calls == 2
-    assert delays == [1.0]
+    assert delays == [60.0]
 
 
 def test_batch_saves_successes_before_retrying_a_rate_limit(tmp_path):
@@ -145,7 +152,7 @@ def test_batch_saves_successes_before_retrying_a_rate_limit(tmp_path):
         def add(self, request, request_id=None):
             self.ids.append(request_id)
 
-        def execute(self, num_retries: int = 0):
+        def execute(self):
             for message_id in self.ids:
                 state["attempts"][message_id] = state["attempts"].get(message_id, 0) + 1
                 if message_id == "m2" and state["attempts"][message_id] == 1:
@@ -172,5 +179,98 @@ def test_batch_saves_successes_before_retrying_a_rate_limit(tmp_path):
     assert [email.id for email in found] == ["m1", "m2"]
     assert saved == ["m1", "m2"]
     assert store.get_message("m1") is not None
-    assert delays == [1]
+    assert delays == [60]
+    assert min(delays) >= 60
     store.close()
+
+
+def test_quota_text_without_json_reason_is_a_rate_limit():
+    resp = _Resp()
+    resp.status = 403
+    content = b"Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user'"
+    exc = HttpError(resp, content)
+    assert is_rate_limit_error(exc)
+    assert is_retryable_google_error(exc)
+    assert rate_limit_delay(exc, minimum=60) == 60
+
+
+def test_retry_after_is_honored_when_it_is_longer_than_60_seconds():
+    resp = _Resp()
+    resp.status = 429
+    resp["Retry-After"] = "90"
+    exc = HttpError(resp, b'{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')
+    assert rate_limit_delay(exc, minimum=60) == 90
+    resp["Retry-After"] = "5"
+    short = HttpError(resp, b'{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')
+    assert rate_limit_delay(short, minimum=60) == 60
+
+
+def test_batch_callback_quota_error_waits_at_least_60_seconds():
+    state = {"attempts": {}}
+
+    class _Batch:
+        def __init__(self, callback):
+            self.callback = callback
+            self.ids: list[str] = []
+
+        def add(self, request, request_id=None):
+            self.ids.append(request_id)
+
+        def execute(self):
+            for message_id in self.ids:
+                state["attempts"][message_id] = state["attempts"].get(message_id, 0) + 1
+                if state["attempts"][message_id] == 1:
+                    resp = _Resp()
+                    resp.status = 403
+                    self.callback(
+                        message_id,
+                        None,
+                        HttpError(
+                            resp,
+                            b"Quota exceeded for quota metric 'Total Query Cost' "
+                            b"and limit 'Units per minute per user'",
+                        ),
+                    )
+                else:
+                    self.callback(message_id, _payload(message_id), None)
+
+    delays: list[float] = []
+    client = GmailClient(
+        _Service(_Messages(_Flaky(0, {"messages": []}), {}), batch_factory=_Batch),
+        sleep=delays.append,
+        throttle_seconds=0,
+        batch_size=10,
+    )
+    found = client.get_messages(["m1"])
+    assert [email.id for email in found] == ["m1"]
+    assert delays == [60]
+    assert min(delays) >= 60
+
+
+def test_rate_limit_budget_stops_the_retry_loop():
+    clock = {"t": 0.0}
+
+    def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        clock["t"] += seconds
+
+    delays: list[float] = []
+    getter = _Flaky(10, _payload("m1"))
+    messages = _Messages(_Flaky(0, {"messages": [{"id": "m1"}]}), {"m1": getter})
+    client = GmailClient(
+        _Service(messages),
+        sleep=sleep,
+        now=lambda: clock["t"],
+        throttle_seconds=0,
+        rate_limit_wait_seconds=60,
+        rate_limit_budget_seconds=100,
+        max_rate_limit_attempts=20,
+    )
+    try:
+        client.get_messages(["m1"])
+    except HttpError:
+        pass
+    else:
+        raise AssertionError("expected the budget to stop retries")
+    assert delays == [60]
+    assert sum(delays) <= 100

@@ -33,6 +33,14 @@ def _env_int(name: str, default: int) -> int:
         raise JobTrackerError(f"{name} must be an integer, got {raw!r}.") from exc
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name, str(default))
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise JobTrackerError(f"{name} must be a number, got {raw!r}.") from exc
+
+
 class Settings(BaseModel):
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-4-5"
@@ -47,6 +55,12 @@ class Settings(BaseModel):
     sync_overlap_days: int = 1
     initial_sync_days: int = 14
     timezone: str = "America/New_York"
+    gmail_batch_size: int = 10
+    gmail_batch_pause_seconds: float = 1.0
+    gmail_get_pause_seconds: float = 0.25
+    gmail_rate_limit_wait_seconds: float = 60.0
+    gmail_rate_limit_attempts: int = 20
+    gmail_rate_limit_budget_seconds: float = 3600.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -65,6 +79,12 @@ class Settings(BaseModel):
             sync_overlap_days=_env_int("SYNC_OVERLAP_DAYS", 1),
             initial_sync_days=_env_int("INITIAL_SYNC_DAYS", 14),
             timezone=_env("TRACKER_TIMEZONE") or _env("TZ") or "America/New_York",
+            gmail_batch_size=_env_int("GMAIL_BATCH_SIZE", 10),
+            gmail_batch_pause_seconds=_env_float("GMAIL_BATCH_PAUSE_SECONDS", 1.0),
+            gmail_get_pause_seconds=_env_float("GMAIL_GET_PAUSE_SECONDS", 0.25),
+            gmail_rate_limit_wait_seconds=_env_float("GMAIL_RATE_LIMIT_WAIT_SECONDS", 60.0),
+            gmail_rate_limit_attempts=_env_int("GMAIL_RATE_LIMIT_ATTEMPTS", 20),
+            gmail_rate_limit_budget_seconds=_env_float("GMAIL_RATE_LIMIT_BUDGET_SECONDS", 3600.0),
         )
 
     def require_google_files(self) -> None:

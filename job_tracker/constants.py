@@ -4,6 +4,12 @@
 # statuses after a logic change. tests/test_logic_version.py hashes rules.py
 # and CONTRIBUTING.md explains the same step.
 LOGIC_VERSION = "1"
+
+# Bump when parse_gmail_message changes. Cached bodies from an older version
+# are fetched again. Leave this alone for a logic-only change; that uses
+# LOGIC_VERSION above. Existing rows written before this column existed are
+# treated as version 1.
+FETCH_CACHE_VERSION = "1"
 MAX_BODY_CHARS = 4000
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
