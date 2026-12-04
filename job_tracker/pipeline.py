@@ -30,6 +30,8 @@ from job_tracker.tracker import merge_applications
 @dataclass
 class SyncStats:
     fetched: int = 0
+    messages_cached: int = 0
+    messages_fetched: int = 0
     excluded: int = 0
     cached: int = 0
     classified_rules: int = 0
@@ -43,6 +45,36 @@ def resolve_since(store: Store, today: date, initial_days: int, overlap_days: in
     if not raw:
         return today - timedelta(days=initial_days)
     return date.fromisoformat(raw) - timedelta(days=overlap_days)
+
+
+def load_messages(gmail: GmailClient, store: Store, query: str) -> tuple[list[EmailMessage], int, int]:
+    """Fetch mail, writing each body to sqlite before the next one is requested.
+
+    A rerun uses the saved body and does not call Gmail get again. Classifications
+    are stored separately, one message at a time, inside ``classify_email``.
+    """
+    if not hasattr(gmail, "list_message_refs"):
+        messages = gmail.search(query)
+        for message in messages:
+            store.save_message(message)
+        return messages, 0, len(messages)
+
+    refs = gmail.list_message_refs(query)
+    by_id: dict[str, EmailMessage] = {}
+    missing: list[str] = []
+    cached = 0
+    for ref in refs:
+        hit = store.get_message(ref["id"])
+        if hit is not None:
+            by_id[ref["id"]] = hit
+            cached += 1
+        else:
+            missing.append(ref["id"])
+    fetched = gmail.get_messages(missing, on_message=store.save_message)
+    for message in fetched:
+        by_id[message.id] = message
+    ordered = [by_id[ref["id"]] for ref in refs if ref["id"] in by_id]
+    return ordered, cached, len(fetched)
 
 
 def build_sheet_update(
@@ -219,7 +251,7 @@ def _run(
         sheets = sheets or build_sheets_client(settings)
         llm = llm or build_llm(settings)
         sheets.ensure_tab()
-        messages = gmail.search(build_search_query(since))
+        messages, cached_count, fetched_count = load_messages(gmail, store, build_search_query(since))
         updated, stats = build_sheet_update(
             messages,
             sheets.read_rows(),
@@ -229,6 +261,8 @@ def _run(
             owner_email=settings.owner_email,
             quiet_days=settings.followup_quiet_days,
         )
+        stats.messages_cached = cached_count
+        stats.messages_fetched = fetched_count
         sheets.write_rows(updated)
         store.set_meta("last_sync", today.isoformat())
         return stats

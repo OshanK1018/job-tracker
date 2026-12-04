@@ -106,6 +106,8 @@ Sheet columns:
 
 `Days since last update` and `Follow-up due` refresh when sync runs. Status is rewritten from mail. Notes are kept.
 
+If Gmail returns `403 rateLimitExceeded`, `429`, or a 5xx, the client waits and retries. Each message body is written to the local sqlite cache as soon as it arrives, and each classification is written as soon as it is made. Run the same command again after a crash: saved messages are not downloaded again, and saved classifications are not sent to the model again.
+
 ## Architecture
 
 ```mermaid

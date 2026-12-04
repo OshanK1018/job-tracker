@@ -64,7 +64,7 @@ class _Exec:
     def __init__(self, payload):
         self.payload = payload
 
-    def execute(self):
+    def execute(self, num_retries: int = 0):
         return self.payload
 
 
@@ -142,7 +142,7 @@ def test_gmail_client_paginates_and_creates_a_draft_without_sending():
         "m2": _api_message("m2", "t2", "Second"),
     }
     service = _Service(_Messages(pages, full))
-    client = GmailClient(service)
+    client = GmailClient(service, throttle_seconds=0, sleep=lambda _seconds: None)
     found = client.search("after:2026/10/19 application")
     assert [email.id for email in found] == ["m1", "m2"]
     assert service.users().messages().listed[1]["pageToken"] == "page-2"

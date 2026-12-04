@@ -96,7 +96,9 @@ def parse_since(value: str) -> date:
 
 def _print_stats(stats: SyncStats) -> None:
     typer.echo(
-        f"Fetched {stats.fetched}. Excluded {stats.excluded}. Cached {stats.cached}. "
+        f"Fetched {stats.fetched}. Mail cache {stats.messages_cached}. "
+        f"Gmail gets {stats.messages_fetched}. Excluded {stats.excluded}. "
+        f"Cached classifications {stats.cached}. "
         f"Rules {stats.classified_rules}. Model {stats.classified_llm}. "
         f"Dropped without a company {stats.dropped_without_company}. "
         f"Applications in this batch {stats.applications}."
