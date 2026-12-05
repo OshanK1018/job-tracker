@@ -7,6 +7,8 @@ _COMPANY_SUFFIX = re.compile(r"\b(incorporated|inc|llc|ltd|limited|corp|corporat
 
 def normalize_company(name: str) -> str:
     text = name.lower().replace("&", " and ")
+    text = text.replace("…", " ").replace("...", " ")
+    text = text.replace(".", "")
     text = text.replace("'", "").replace("’", "")
     text = re.sub(r"[^a-z0-9\s]", " ", text)
     text = _COMPANY_SUFFIX.sub(" ", text)
@@ -21,11 +23,27 @@ def normalize_role(role: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def roles_similar(left: str | None, right: str | None) -> bool:
+    """True when two titles are the same job with a small wording difference."""
+    a = normalize_role(left)
+    b = normalize_role(right)
+    if not a or not b:
+        return False
+    if a == b or a in b or b in a:
+        return True
+    left_words = set(a.split())
+    right_words = set(b.split())
+    if not left_words or not right_words:
+        return False
+    shared = len(left_words & right_words)
+    return shared / min(len(left_words), len(right_words)) >= 0.8
+
+
 def application_key(company: str, role: str | None, thread_id: str = "") -> str:
     """Role-bearing applications merge across threads.
 
-    When the role is missing, the Gmail thread stays part of the key so two
-    role-less applications at the same company are not collapsed.
+    Role-less mail also shares one key per company. ``merge_applications``
+    leaves that row alone only when the company already has two different roles.
     """
     company_key = normalize_company(company)
     if not company_key:
@@ -33,4 +51,6 @@ def application_key(company: str, role: str | None, thread_id: str = "") -> str:
     role_key = normalize_role(role)
     if role_key:
         return f"{company_key}||{role_key}"
-    return f"{company_key}||{MISSING_ROLE}||{thread_id}"
+    # No-role mail shares one key per company. A later pass keeps it separate
+    # only when that company already has two different roles.
+    return f"{company_key}||{MISSING_ROLE}"

@@ -21,6 +21,7 @@ class EmailMessage(BaseModel):
     body: str
     date: datetime
     label_ids: list[str] = Field(default_factory=list)
+    list_unsubscribe: bool = False
 
     @property
     def gmail_link(self) -> str:
@@ -36,6 +37,8 @@ class Classification(BaseModel):
     reason: str
     method: Literal["rules", "llm", "fallback"]
     source: str = "Email"
+    # None means an older cached label that never answered this question.
+    is_application: bool | None = None
 
 
 class RuleHints(BaseModel):
@@ -63,3 +66,4 @@ class Application(BaseModel):
     thread_ids: list[str] = Field(default_factory=list)
     contact_email: str = ""
     key: str = ""
+    earliest_message_day: date | None = None

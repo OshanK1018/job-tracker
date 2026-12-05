@@ -46,6 +46,28 @@ def application_to_row(app: Application, today: date, quiet_days: int = 10) -> l
     return [sanitize_cell(value) for value in values]
 
 
+def copy_notes_onto(applications: list[Application], existing: list[list[str]]) -> None:
+    """Keep Notes when a rebuild collapses several old rows into one."""
+    from job_tracker.normalize import normalize_company, roles_similar
+
+    previous = []
+    for row in existing[1:] if existing else []:
+        parsed = row_to_application(row)
+        if parsed is not None and parsed.notes.strip():
+            previous.append(parsed)
+    for app in applications:
+        notes: list[str] = []
+        for old in previous:
+            if normalize_company(old.company) != normalize_company(app.company):
+                continue
+            if old.role and app.role and not roles_similar(old.role, app.role):
+                continue
+            if old.notes not in notes:
+                notes.append(old.notes)
+        if notes:
+            app.notes = " | ".join(notes)
+
+
 def row_to_application(row: list[str]) -> Application | None:
     cells = [unsanitize_cell(cell) for cell in list(row) + [""] * 10]
     if not any(cell.strip() for cell in cells[:10]):
