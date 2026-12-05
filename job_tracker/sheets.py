@@ -46,6 +46,30 @@ def application_to_row(app: Application, today: date, quiet_days: int = 10) -> l
     return [sanitize_cell(value) for value in values]
 
 
+def copy_notes_onto(applications: list[Application], existing: list[list[str]]) -> None:
+    """Keep Notes. A blank-role note attaches to the most recent row only."""
+    from job_tracker.normalize import normalize_company, roles_similar
+
+    previous = []
+    for row in existing[1:] if existing else []:
+        parsed = row_to_application(row)
+        if parsed is not None and parsed.notes.strip():
+            previous.append(parsed)
+    for old in previous:
+        candidates = []
+        for app in applications:
+            if normalize_company(old.company) != normalize_company(app.company):
+                continue
+            if old.role and app.role and not roles_similar(old.role, app.role, old.company):
+                continue
+            candidates.append(app)
+        if not candidates:
+            continue
+        target = max(candidates, key=lambda app: app.last_update or date.min)
+        if old.notes not in target.notes:
+            target.notes = f"{target.notes} | {old.notes}".strip(" |")
+
+
 def row_to_application(row: list[str]) -> Application | None:
     cells = [unsanitize_cell(cell) for cell in list(row) + [""] * 10]
     if not any(cell.strip() for cell in cells[:10]):

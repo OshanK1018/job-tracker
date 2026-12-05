@@ -69,6 +69,7 @@ def parse_gmail_message(payload: dict) -> EmailMessage:
         body=extract_body(payload.get("payload") or {}),
         date=parse_email_date(headers.get("date", "")),
         label_ids=list(payload.get("labelIds") or []),
+        list_unsubscribe=bool(headers.get("list-unsubscribe")),
     )
 
 

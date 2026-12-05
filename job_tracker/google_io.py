@@ -158,6 +158,9 @@ class GmailClient:
         self._rate_limit_hits = 0
         self._server_hits = 0
 
+    def get_profile(self) -> dict:
+        return self._execute(lambda: self._service.users().getProfile(userId="me"))
+
     def search(self, query: str) -> list[EmailMessage]:
         refs = self.list_message_refs(query)
         return self.get_messages([ref["id"] for ref in refs])

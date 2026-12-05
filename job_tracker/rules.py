@@ -100,6 +100,11 @@ _APPLIED = re.compile(
             r"successfully submitted",
             r"thanks for applying",
             r"thank you for applying",
+            r"we(?:'|’)ll contact you if",
+            r"we will contact you if",
+            r"if there(?:'|’)s a match",
+            r"if there is a match",
+            r"if we find a match",
         ]
     ),
     re.IGNORECASE,
