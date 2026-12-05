@@ -3,7 +3,14 @@ from zoneinfo import ZoneInfo
 
 from job_tracker.mail import human_contact
 from job_tracker.models import Application, Classification, EmailMessage, Status
-from job_tracker.normalize import application_key, normalize_company, normalize_role, roles_similar
+from job_tracker.normalize import (
+    application_key,
+    display_role,
+    normalize_company,
+    normalize_role,
+    prefer_role_display,
+    roles_similar,
+)
 
 
 def message_day(moment: datetime, zone: ZoneInfo | None) -> date:
@@ -36,7 +43,7 @@ def merge_applications(
         company = (classification.company or "").strip()
         if not company:
             continue
-        role = (classification.role or "").strip()
+        role = display_role(classification.role, company)
         company_norm = normalize_company(company)
         existing_key = _key_for_thread(apps, company_norm, email.thread_id)
 
@@ -97,28 +104,35 @@ def _apply_message(
     classification: Classification,
     zone: ZoneInfo | None,
 ) -> None:
-    if classification.role and not app.role:
-        app.role = classification.role.strip()
-    elif classification.role and len(normalize_role(classification.role)) > len(normalize_role(app.role)):
-        app.role = classification.role.strip()
+    if not classification.activity_only:
+        app.role = prefer_role_display(app.role, classification.role or "", app.company)
     day = message_day(email.date, zone)
     if app.earliest_message_day is None or day < app.earliest_message_day:
         app.earliest_message_day = day
-    if classification.status == Status.APPLIED and (app.date_applied is None or day < app.date_applied):
+    if (
+        not classification.activity_only
+        and classification.status == Status.APPLIED
+        and (app.date_applied is None or day < app.date_applied)
+    ):
         app.date_applied = day
     if app.last_update_ts is None or email.date >= app.last_update_ts:
         app.last_update_ts = email.date
         app.last_update = day
-        app.status = classification.status
-        app.gmail_link = email.gmail_link
-        app.thread_id = email.thread_id
+        if not classification.activity_only:
+            app.status = classification.status
+            app.gmail_link = email.gmail_link
+            app.thread_id = email.thread_id
     if email.thread_id and email.thread_id not in app.thread_ids:
         app.thread_ids.append(email.thread_id)
     if classification.source and app.source in {"", "Email"}:
         app.source = classification.source
-    contact = human_contact(email.from_addr)
-    if contact:
-        app.contact_email = contact
+    if "SENT" in email.label_ids:
+        if not app.contact_email:
+            app.contact_email = human_contact(email.to_addr)
+    else:
+        contact = human_contact(email.from_addr)
+        if contact:
+            app.contact_email = contact
 
 
 def _consolidate(apps: list[Application]) -> list[Application]:
@@ -138,7 +152,7 @@ def _consolidate_company(group: list[Application]) -> list[Application]:
     for app in role_apps:
         placed = False
         for cluster in clusters:
-            if any(roles_similar(app.role, other.role) for other in cluster):
+            if any(roles_similar(app.role, other.role, app.company) for other in cluster):
                 cluster.append(app)
                 placed = True
                 break
@@ -159,8 +173,7 @@ def _merge_cluster(cluster: list[Application]) -> Application:
     target = cluster[0]
     for extra in cluster[1:]:
         _absorb(target, extra)
-        if len(normalize_role(extra.role)) > len(normalize_role(target.role)):
-            target.role = extra.role
+        target.role = prefer_role_display(target.role, extra.role, target.company)
     return target
 
 

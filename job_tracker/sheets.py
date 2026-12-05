@@ -60,7 +60,7 @@ def copy_notes_onto(applications: list[Application], existing: list[list[str]]) 
         for app in applications:
             if normalize_company(old.company) != normalize_company(app.company):
                 continue
-            if old.role and app.role and not roles_similar(old.role, app.role):
+            if old.role and app.role and not roles_similar(old.role, app.role, old.company):
                 continue
             candidates.append(app)
         if not candidates:

@@ -24,7 +24,7 @@ from job_tracker.google_io import (
     build_sheets_client,
 )
 from job_tracker.models import Classification, EmailMessage
-from job_tracker.quality import ambiguous_for_model, is_non_job, parse_deny_domains
+from job_tracker.quality import ambiguous_for_model, parse_deny_domains
 from job_tracker.rules import route_email
 from job_tracker.sheets import application_to_row, applications_from_sheet, copy_notes_onto, merge_sheet_rows
 from job_tracker.store import Store
@@ -180,28 +180,15 @@ def note_fallback_streak(method: str, *, limit: int, streak: list[int]) -> None:
 
 
 def prepare_pairs(pairs, denylist: set[str], *, owner_email: str = "", user_name: str = ""):
-    from job_tracker.quality import resolve_company_and_source, sanitize_role
+    from job_tracker.quality import select_applications
 
-    prepared = []
-    for email, result in pairs:
-        if result is None or is_non_job(
-            email, result, denylist, owner_email=owner_email, user_name=user_name
-        ):
-            continue
-        company, source = resolve_company_and_source(
-            email,
-            result.company,
-            result.source,
-            user_name=user_name,
-            owner_email=owner_email,
-        )
-        if not company:
-            continue
-        role = sanitize_role(result.role)
-        prepared.append(
-            (email, result.model_copy(update={"company": company, "source": source, "role": role}))
-        )
-    return prepared
+    kept, _drops = select_applications(
+        pairs,
+        denylist,
+        owner_email=owner_email,
+        user_name=user_name,
+    )
+    return kept
 
 
 def _write_progress(
@@ -486,33 +473,26 @@ def partition_cached(
     owner_email: str = "",
     user_name: str = "",
 ) -> tuple[list[tuple[EmailMessage, Classification]], dict[str, int]]:
-    from job_tracker.quality import resolve_company_and_source, sanitize_role
+    from job_tracker.quality import select_applications
 
     labels = store.list_classifications(LOGIC_VERSION)
-    pairs: list[tuple[EmailMessage, Classification]] = []
+    raw: list[tuple[EmailMessage, Classification]] = []
     drops: dict[str, int] = {}
     for email in store.list_messages():
         label = labels.get(email.id)
         if label is None:
             drops["no_classification"] = drops.get("no_classification", 0) + 1
             continue
-        reason = is_non_job(email, label, denylist, owner_email=owner_email, user_name=user_name)
-        if reason:
-            drops[reason] = drops.get(reason, 0) + 1
-            continue
-        company, source = resolve_company_and_source(
-            email,
-            label.company,
-            label.source,
-            user_name=user_name,
-            owner_email=owner_email,
-        )
-        if not company:
-            drops["no_company"] = drops.get("no_company", 0) + 1
-            continue
-        role = sanitize_role(label.role)
-        pairs.append((email, label.model_copy(update={"company": company, "source": source, "role": role})))
-    return pairs, drops
+        raw.append((email, label))
+    kept, reasons = select_applications(
+        raw,
+        denylist,
+        owner_email=owner_email,
+        user_name=user_name,
+    )
+    for reason, count in reasons.items():
+        drops[reason] = drops.get(reason, 0) + count
+    return kept, drops
 
 
 def run_rebuild(
@@ -606,7 +586,7 @@ def _matches_application(old, apps, normalize_company, roles_similar) -> bool:
     for app in apps:
         if normalize_company(old.company) != normalize_company(app.company):
             continue
-        if not old.role or not app.role or roles_similar(old.role, app.role):
+        if not old.role or not app.role or roles_similar(old.role, app.role, old.company):
             return True
     return False
 

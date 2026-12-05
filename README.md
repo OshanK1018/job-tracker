@@ -103,7 +103,7 @@ uv run job-tracker classify-ambiguous
 
 `rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role, and it keeps rows you added by hand when they do not match a cached application. A note on a blank-role row is attached to the most recent role at that company. `--dry-run` prints row counts, statuses, follow-ups due, and drop reasons, and it does not write the sheet. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend. It calls Claude only with `--yes`.
 
-Set `USER_NAME` to your own name so sent mail is not stored as a company. The address comes from `OWNER_EMAIL`, or from the Gmail profile when a live rebuild has no `OWNER_EMAIL`. Neither value is hardcoded.
+Set `USER_NAME` to your own name so it is never stored as a company. The address comes from `OWNER_EMAIL`, or from the Gmail profile when a live rebuild has no `OWNER_EMAIL`. Neither value is hardcoded. Sent mail is kept as an application when the employer is in the recipient, the subject, or the body (`Application for Installer at Bright Sign`). A personal webmail recipient with no employer in the text is skipped. A reply on a thread that is already tracked only moves the last-update date.
 
 `backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced. "Today" is the calendar date in `TRACKER_TIMEZONE` (or `TZ` if that is unset), default `America/New_York`, not UTC.
 
@@ -153,7 +153,7 @@ Confident local templates, when the body does not contradict them:
 - Handshake: `Application sent to {Company}`. Match and profile mail is dropped.
 - Indeed: `Indeed Application: {Role}`.
 - CareerPlug confirmations.
-- Your own sent mail: `{Role} application — {Name}`. The name is you, not the company. The company comes from a `Company:` line or the To display name.
+- Your own sent mail: `{Role} application — {Name}`, or `Application for {Role} at {Company}`. The name is you, not the company. The company comes from the recipient, a `Company:` line, or that subject. A reply on a thread that is already tracked only updates the last activity.
 - Workday: the company is often only the From local part, such as `acme@myworkday.com`. Status still comes from the model.
 
 Rows with no role are kept separate per Gmail thread so two Greenhouse applications at the same company are not collapsed. A later message on that thread that names the role updates the row. `Northwind Labs, Inc.` and `Northwind Labs` are the same company.

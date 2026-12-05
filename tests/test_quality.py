@@ -176,7 +176,7 @@ def test_sent_mail_and_the_user_name_are_not_a_company():
         set(),
         owner_email="alex@example.com",
     )
-    assert reason == "sent"
+    assert reason == "user_name"
     kept = message(from_addr="Jobs <jobs@northwind.example>")
     assert (
         is_non_job(
@@ -187,6 +187,187 @@ def test_sent_mail_and_the_user_name_are_not_a_company():
         )
         == "user_name"
     )
+
+
+def test_sent_mail_to_an_employer_is_kept_as_applied():
+    from job_tracker.pipeline import prepare_pairs
+
+    email = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Cedar Dental <jobs@cedardental.example>",
+        subject="Dental Assistant application — Alex Example",
+        body="Please find my resume attached.",
+        label_ids=["SENT"],
+        date=dt("2026-10-02"),
+    )
+    pairs = prepare_pairs(
+        [(email, classification(company="Alex Example", role="Alex Example", status=Status.APPLIED))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert len(pairs) == 1
+    assert pairs[0][1].company == "Cedar Dental"
+    assert pairs[0][1].role == "Dental Assistant"
+    assert pairs[0][1].status == Status.APPLIED
+    apps = merge_applications(pairs)
+    assert len(apps) == 1
+    assert apps[0].company == "Cedar Dental"
+    assert apps[0].date_applied == date(2026, 10, 2)
+
+
+def test_sent_mail_to_personal_webmail_without_an_employer_is_skipped():
+    from job_tracker.pipeline import prepare_pairs
+
+    email = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Sam Person <sam@gmail.com>",
+        subject="Hello",
+        body="Sharing my resume.",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [(email, classification(company="Alex Example", role=None))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert pairs == []
+
+
+def test_sent_mail_names_the_employer_in_the_subject():
+    from job_tracker.pipeline import prepare_pairs
+
+    email = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Sam Person <sam@gmail.com>",
+        subject="Application for Receptionist at Harbor Law",
+        body="Resume attached.",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [(email, classification(company="Alex Example", role=None))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert len(pairs) == 1
+    assert pairs[0][1].company == "Harbor Law"
+    assert pairs[0][1].role == "Receptionist"
+    assert pairs[0][1].status == Status.APPLIED
+
+
+def test_sent_reply_updates_last_activity_and_keeps_status():
+    from job_tracker.pipeline import prepare_pairs
+
+    inbound = message(
+        id="m1",
+        thread_id="t-law",
+        from_addr="Harbor Law <jobs@harborlaw.example>",
+        subject="Interview",
+        date=dt("2026-10-01"),
+    )
+    reply = message(
+        id="m2",
+        thread_id="t-law",
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Harbor Law <jobs@harborlaw.example>",
+        subject="Re: Interview",
+        body="Thank you, I can meet Tuesday.",
+        date=dt("2026-10-05"),
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [
+            (inbound, classification(company="Harbor Law", role="Receptionist", status=Status.INTERVIEW)),
+            (reply, classification(company="Alex Example", role=None, status=Status.APPLIED)),
+        ],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    apps = merge_applications(pairs)
+    assert len(apps) == 1
+    assert apps[0].company == "Harbor Law"
+    assert apps[0].status == Status.INTERVIEW
+    assert apps[0].last_update == date(2026, 10, 5)
+    assert apps[0].date_applied is None
+
+
+def test_sent_cover_letter_then_rejection_stays_one_application():
+    from job_tracker.pipeline import prepare_pairs
+
+    sent = message(
+        id="m1",
+        thread_id="t-sign",
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Bright Sign <jobs@brightsign.example>",
+        subject="Application for Installer at Bright Sign",
+        body="Resume attached.",
+        date=dt("2026-09-01"),
+        label_ids=["SENT"],
+    )
+    rejection = message(
+        id="m2",
+        thread_id="t-sign",
+        from_addr="Bright Sign <jobs@brightsign.example>",
+        subject="Your application",
+        body="We will not be moving forward.",
+        date=dt("2026-10-01"),
+    )
+    pairs = prepare_pairs(
+        [
+            (sent, classification(company="Alex Example", role=None, status=Status.APPLIED)),
+            (
+                rejection,
+                classification(company="Bright Sign", role="Installer", status=Status.REJECTED),
+            ),
+        ],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    apps = merge_applications(pairs)
+    assert len(apps) == 1
+    assert apps[0].company == "Bright Sign"
+    assert apps[0].status == Status.REJECTED
+    assert apps[0].date_applied == date(2026, 9, 1)
+    assert apps[0].role == "Installer"
+
+
+def test_company_suffix_on_a_role_merges_with_the_blank_row():
+    items = [
+        (
+            message(id="m1", date=dt("2026-10-01"), thread_id="t1"),
+            classification(
+                company="State Farm",
+                role="Receptionist - State Farm Agent Team Member",
+                status=Status.INTERVIEW,
+            ),
+        ),
+        (
+            message(id="m2", date=dt("2026-10-15"), thread_id="t2"),
+            classification(company="State Farm", role="Receptionist", status=Status.INTERVIEW),
+        ),
+        (
+            message(id="m3", date=dt("2026-11-01"), thread_id="t3"),
+            classification(company="State Farm", role="", status=Status.REJECTED),
+        ),
+    ]
+    apps = merge_applications(items)
+    assert len(apps) == 1
+    assert apps[0].role == "Receptionist"
+    assert apps[0].status == Status.REJECTED
+    assert apps[0].company == "State Farm"
+
+
+def test_ats_prefix_is_not_the_employer_and_role_keeps_parentheses():
+    assert sanitize_company("MyWorkday T-Mobile") == "T-Mobile"
+    assert sanitize_company("MyGreenhouse") is None
+    assert sanitize_company("Glassdoor Community") is None
+    from job_tracker.quality import sanitize_role
+
+    assert sanitize_role("Registered Nurse (RN)") == "Registered Nurse (RN)"
 
 
 def test_board_sender_does_not_become_the_company():

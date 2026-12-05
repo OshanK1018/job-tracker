@@ -39,6 +39,8 @@ class Classification(BaseModel):
     source: str = "Email"
     # None means an older cached label that never answered this question.
     is_application: bool | None = None
+    # Rebuild-only. A sent reply updates last activity and does not change status.
+    activity_only: bool = False
 
 
 class RuleHints(BaseModel):

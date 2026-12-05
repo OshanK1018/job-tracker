@@ -23,10 +23,72 @@ def normalize_role(role: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def roles_similar(left: str | None, right: str | None) -> bool:
+_ROLE_SUFFIX = re.compile(r"^(.*)\s+[-–—|]\s+(.*)$")
+_ROLE_BOILERPLATE = frozenset({"agent", "team", "member"})
+
+
+def strip_role_decoration(role: str | None, company: str = "") -> str:
+    """Drop a trailing company or boilerplate suffix from a title.
+
+    ``Receptionist - State Farm Agent Team Member`` and ``Receptionist`` are
+    the same role at State Farm. A one-word title is left unchanged, so
+    ``Designer`` does not become a match for ``Interior Designer``.
+    """
+    if not role:
+        return ""
+    text = role.strip()
+    company_words = set(normalize_company(company).split()) if company else set()
+    while text:
+        match = _ROLE_SUFFIX.match(text)
+        if not match:
+            break
+        head, suffix = match.group(1).strip(), match.group(2).strip()
+        if not head or not _suffix_is_decoration(suffix, company_words):
+            break
+        text = head
+    return text
+
+
+def _suffix_is_decoration(suffix: str, company_words: set[str]) -> bool:
+    words = set(normalize_role(suffix).split())
+    if not words:
+        return False
+    if company_words and words == company_words:
+        return True
+    extra = words - company_words
+    if company_words and company_words <= words and extra <= _ROLE_BOILERPLATE:
+        return True
+    return words <= _ROLE_BOILERPLATE
+
+
+def display_role(role: str | None, company: str = "") -> str:
+    stripped = strip_role_decoration(role, company).strip()
+    if stripped:
+        return stripped
+    return (role or "").strip()
+
+
+def prefer_role_display(current: str, candidate: str, company: str = "") -> str:
+    """Keep the clean title when the other one only adds a company suffix."""
+    current_shown = display_role(current, company)
+    candidate_shown = display_role(candidate, company)
+    current_core = normalize_role(current_shown)
+    candidate_core = normalize_role(candidate_shown)
+    if not candidate_core:
+        return current_shown or (current or "").strip()
+    if not current_core or current_core == candidate_core:
+        if current_core == candidate_core and len(candidate_shown) < len(current_shown):
+            return candidate_shown
+        return current_shown or candidate_shown
+    if len(candidate_core) > len(current_core):
+        return candidate_shown
+    return current_shown
+
+
+def roles_similar(left: str | None, right: str | None, company: str = "") -> bool:
     """True when two titles are the same job with a small wording difference."""
-    a = normalize_role(left)
-    b = normalize_role(right)
+    a = normalize_role(strip_role_decoration(left, company))
+    b = normalize_role(strip_role_decoration(right, company))
     if not a or not b or (a != b and (len(a.split()) < 2 or len(b.split()) < 2)):
         return a == b and bool(a)
     if a == b:
@@ -54,7 +116,7 @@ def application_key(company: str, role: str | None, thread_id: str = "") -> str:
     company_key = normalize_company(company)
     if not company_key:
         return ""
-    role_key = normalize_role(role)
+    role_key = normalize_role(strip_role_decoration(role, company))
     if role_key:
         return f"{company_key}||{role_key}"
     # No-role mail shares one key per company. A later pass keeps it separate
