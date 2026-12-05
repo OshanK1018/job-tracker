@@ -47,7 +47,7 @@ def application_to_row(app: Application, today: date, quiet_days: int = 10) -> l
 
 
 def copy_notes_onto(applications: list[Application], existing: list[list[str]]) -> None:
-    """Keep Notes when a rebuild collapses several old rows into one."""
+    """Keep Notes. A blank-role note attaches to the most recent row only."""
     from job_tracker.normalize import normalize_company, roles_similar
 
     previous = []
@@ -55,17 +55,19 @@ def copy_notes_onto(applications: list[Application], existing: list[list[str]]) 
         parsed = row_to_application(row)
         if parsed is not None and parsed.notes.strip():
             previous.append(parsed)
-    for app in applications:
-        notes: list[str] = []
-        for old in previous:
+    for old in previous:
+        candidates = []
+        for app in applications:
             if normalize_company(old.company) != normalize_company(app.company):
                 continue
             if old.role and app.role and not roles_similar(old.role, app.role):
                 continue
-            if old.notes not in notes:
-                notes.append(old.notes)
-        if notes:
-            app.notes = " | ".join(notes)
+            candidates.append(app)
+        if not candidates:
+            continue
+        target = max(candidates, key=lambda app: app.last_update or date.min)
+        if old.notes not in target.notes:
+            target.notes = f"{target.notes} | {old.notes}".strip(" |")
 
 
 def row_to_application(row: list[str]) -> Application | None:

@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -24,7 +24,7 @@ from job_tracker.google_io import (
     build_sheets_client,
 )
 from job_tracker.models import Classification, EmailMessage
-from job_tracker.quality import ambiguous_for_model, is_non_job, parse_deny_domains, sanitize_company
+from job_tracker.quality import ambiguous_for_model, is_non_job, parse_deny_domains
 from job_tracker.rules import route_email
 from job_tracker.sheets import application_to_row, applications_from_sheet, copy_notes_onto, merge_sheet_rows
 from job_tracker.store import Store
@@ -46,6 +46,9 @@ class SyncStats:
     input_tokens: int = 0
     output_tokens: int = 0
     applications: int = 0
+    followups_due: int = 0
+    drops: dict[str, int] = field(default_factory=dict)
+    status_counts: dict[str, int] = field(default_factory=dict)
 
     def estimated_usd(self) -> float:
         return (self.input_tokens / 1_000_000) * 2 + (self.output_tokens / 1_000_000) * 10
@@ -176,15 +179,28 @@ def note_fallback_streak(method: str, *, limit: int, streak: list[int]) -> None:
     streak[0] = 0
 
 
-def prepare_pairs(pairs, denylist: set[str]):
+def prepare_pairs(pairs, denylist: set[str], *, owner_email: str = "", user_name: str = ""):
+    from job_tracker.quality import resolve_company_and_source, sanitize_role
+
     prepared = []
     for email, result in pairs:
-        if result is None or is_non_job(email, result, denylist):
+        if result is None or is_non_job(
+            email, result, denylist, owner_email=owner_email, user_name=user_name
+        ):
             continue
-        company = sanitize_company(result.company, email.from_addr)
+        company, source = resolve_company_and_source(
+            email,
+            result.company,
+            result.source,
+            user_name=user_name,
+            owner_email=owner_email,
+        )
         if not company:
             continue
-        prepared.append((email, result.model_copy(update={"company": company})))
+        role = sanitize_role(result.role)
+        prepared.append(
+            (email, result.model_copy(update={"company": company, "source": source, "role": role}))
+        )
     return prepared
 
 
@@ -200,8 +216,10 @@ def _write_progress(
     denylist: set[str],
     zone,
     since: date | None,
+    owner_email: str = "",
+    user_name: str = "",
 ) -> None:
-    classified = prepare_pairs(pairs, denylist)
+    classified = prepare_pairs(pairs, denylist, owner_email=owner_email, user_name=user_name)
     missing_company = [
         result for _email, result in pairs if result is not None and not (result.company or "").strip()
     ]
@@ -430,6 +448,8 @@ def _run(
                     denylist=denylist,
                     zone=zone,
                     since=since,
+                    owner_email=settings.owner_email,
+                    user_name=settings.user_name,
                 )
             except Exception as write_error:
                 fetch_error.add_note(
@@ -448,6 +468,8 @@ def _run(
             denylist=denylist,
             zone=zone,
             since=since,
+            owner_email=settings.owner_email,
+            user_name=settings.user_name,
         )
         _copy_usage(stats, llm)
         store.set_meta("last_sync", today.isoformat())
@@ -457,18 +479,40 @@ def _run(
             store.close()
 
 
-def cached_pairs(store: Store, denylist: set[str]) -> list[tuple[EmailMessage, Classification]]:
+def partition_cached(
+    store: Store,
+    denylist: set[str],
+    *,
+    owner_email: str = "",
+    user_name: str = "",
+) -> tuple[list[tuple[EmailMessage, Classification]], dict[str, int]]:
+    from job_tracker.quality import resolve_company_and_source, sanitize_role
+
     labels = store.list_classifications(LOGIC_VERSION)
-    pairs = []
+    pairs: list[tuple[EmailMessage, Classification]] = []
+    drops: dict[str, int] = {}
     for email in store.list_messages():
         label = labels.get(email.id)
-        if label is None or is_non_job(email, label, denylist):
+        if label is None:
+            drops["no_classification"] = drops.get("no_classification", 0) + 1
             continue
-        company = sanitize_company(label.company, email.from_addr)
+        reason = is_non_job(email, label, denylist, owner_email=owner_email, user_name=user_name)
+        if reason:
+            drops[reason] = drops.get(reason, 0) + 1
+            continue
+        company, source = resolve_company_and_source(
+            email,
+            label.company,
+            label.source,
+            user_name=user_name,
+            owner_email=owner_email,
+        )
         if not company:
+            drops["no_company"] = drops.get("no_company", 0) + 1
             continue
-        pairs.append((email, label.model_copy(update={"company": company})))
-    return pairs
+        role = sanitize_role(label.role)
+        pairs.append((email, label.model_copy(update={"company": company, "source": source, "role": role})))
+    return pairs, drops
 
 
 def run_rebuild(
@@ -478,34 +522,93 @@ def run_rebuild(
     today: date | None = None,
     sheets: SheetsClient | None = None,
     store: Store | None = None,
+    dry_run: bool = False,
 ) -> SyncStats:
     """Rewrite the sheet from sqlite. Does not call Claude."""
     today = today or local_today(settings)
     own_store = store is None
     store = store or Store(settings.database_path)
     try:
+        if since is None:
+            raw = store.get_meta("earliest_since")
+            since = date.fromisoformat(raw) if raw else None
+        denylist = parse_deny_domains(settings.deny_domains)
+        owner_email = settings.owner_email
+        if sheets is None and not dry_run and not owner_email:
+            owner_email = _profile_email(settings) or owner_email
+        pairs, drops = partition_cached(
+            store,
+            denylist,
+            owner_email=owner_email,
+            user_name=settings.user_name,
+        )
+        apps = merge_applications(pairs, zone=ZoneInfo(settings.timezone), since=since)
+        stats = _rebuild_stats(apps, today, settings.followup_quiet_days, drops)
+        if dry_run:
+            return stats
         if sheets is None:
             settings.require_google_files()
             if not settings.sheet_id:
                 raise JobTrackerError("Missing environment variable: SHEET_ID")
             sheets = build_sheets_client(settings)
         sheets.ensure_tab()
-        if since is None:
-            raw = store.get_meta("earliest_since")
-            since = date.fromisoformat(raw) if raw else None
-        denylist = parse_deny_domains(settings.deny_domains)
-        pairs = cached_pairs(store, denylist)
-        apps = merge_applications(pairs, zone=ZoneInfo(settings.timezone), since=since)
         existing = sheets.read_rows()
         copy_notes_onto(apps, existing)
         body = [application_to_row(app, today, settings.followup_quiet_days) for app in apps]
-        rows = [list(SHEET_HEADERS), *body]
-        sheets.write_rows(rows)
-        stats = SyncStats(fetched=len(pairs), applications=len(apps))
+        manual = _unmatched_rows(existing, apps, today, settings.followup_quiet_days)
+        sheets.write_rows([list(SHEET_HEADERS), *body, *manual])
         return stats
     finally:
         if own_store:
             store.close()
+
+
+def _profile_email(settings: Settings) -> str:
+    try:
+        profile = build_gmail_client(settings).get_profile()
+    except Exception:
+        return ""
+    return str(profile.get("emailAddress") or "")
+
+
+def _rebuild_stats(apps, today: date, quiet_days: int, drops: dict[str, int]) -> SyncStats:
+    from job_tracker.sheets import follow_up_due
+
+    stats = SyncStats(applications=len(apps), claude_calls=0)
+    stats.drops = drops
+    counts = {"applied": 0, "rejected": 0, "interview": 0, "needs_action": 0}
+    due = 0
+    for app in apps:
+        counts[app.status.value] = counts.get(app.status.value, 0) + 1
+        if follow_up_due(app.status, app.last_update, today, quiet_days) == "yes":
+            due += 1
+    stats.status_counts = counts
+    stats.followups_due = due
+    return stats
+
+
+def _unmatched_rows(existing, apps, today: date, quiet_days: int) -> list[list[str]]:
+    from job_tracker.normalize import normalize_company, roles_similar
+    from job_tracker.sheets import row_to_application
+
+    rows = []
+    for row in existing[1:] if existing else []:
+        parsed = row_to_application(row)
+        if parsed is None:
+            continue
+        if _matches_application(parsed, apps, normalize_company, roles_similar):
+            continue
+        rows.append(application_to_row(parsed, today, quiet_days))
+    return rows
+
+
+def _matches_application(old, apps, normalize_company, roles_similar) -> bool:
+    for app in apps:
+        if normalize_company(old.company) != normalize_company(app.company):
+            continue
+        if not old.role or not app.role or roles_similar(old.role, app.role):
+            return True
+    return False
 
 
 def ambiguous_messages(store: Store, denylist: set[str]) -> list[tuple[EmailMessage, Classification]]:

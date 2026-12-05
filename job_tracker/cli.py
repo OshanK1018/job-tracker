@@ -61,9 +61,10 @@ def _sync() -> None:
 @app.command("rebuild-sheet")
 def rebuild_sheet(
     since: str = typer.Option("", "--since", help="Optional YYYY-MM-DD clamp for Date applied."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print counts only. Do not write the sheet."),
 ) -> None:
     """Rewrite the sheet from the local cache. Does not call Claude."""
-    _guard(lambda: _rebuild(since))
+    _guard(lambda: _rebuild(since, dry_run))
 
 
 @app.command("classify-ambiguous")
@@ -78,12 +79,22 @@ def classify_ambiguous(
     _guard(lambda: _classify_ambiguous(yes))
 
 
-def _rebuild(since: str) -> None:
+def _rebuild(since: str, dry_run: bool) -> None:
     parsed = parse_since(since) if since else None
-    stats = run_rebuild(Settings.from_env(), since=parsed)
-    typer.echo(
-        f"Rebuilt {stats.applications} applications from {stats.fetched} cached messages. Claude calls 0."
-    )
+    stats = run_rebuild(Settings.from_env(), since=parsed, dry_run=dry_run)
+    counts = stats.status_counts or {}
+    typer.echo(f"Rows: {stats.applications}")
+    typer.echo(f"Applied: {counts.get('applied', 0)}")
+    typer.echo(f"Rejected: {counts.get('rejected', 0)}")
+    typer.echo(f"Interview: {counts.get('interview', 0)}")
+    typer.echo(f"Needs action: {counts.get('needs_action', 0)}")
+    typer.echo(f"Follow-ups due: {stats.followups_due}")
+    typer.echo("Drops:")
+    for reason, count in sorted((stats.drops or {}).items()):
+        typer.echo(f"  {reason}: {count}")
+    typer.echo("Claude calls: 0")
+    if dry_run:
+        typer.echo("Dry run: the sheet was not written.")
 
 
 def _classify_ambiguous(yes: bool) -> None:

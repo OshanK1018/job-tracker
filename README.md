@@ -80,6 +80,7 @@ Fill in:
 | `SHEET_ID` | yes | Spreadsheet id |
 | `SHEET_TAB` | no | Defaults to `Applications` |
 | `OWNER_EMAIL` | no | Extra way to recognize your sent mail. The `SENT` label is enough for a normal mailbox |
+| `USER_NAME` | no | Your name, so it is never stored as a company. Not hardcoded |
 | `DATABASE_PATH` | no | Defaults to `data/job_tracker.sqlite` |
 | `FOLLOWUP_QUIET_DAYS` | no | Defaults to `10` |
 | `FOLLOWUP_REDRAFT_DAYS` | no | Defaults to `7` |
@@ -96,10 +97,13 @@ uv run job-tracker followups --dry-run
 uv run job-tracker followups
 uv run job-tracker followups --quiet
 uv run job-tracker rebuild-sheet
+uv run job-tracker rebuild-sheet --dry-run
 uv run job-tracker classify-ambiguous
 ```
 
-`rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend. It calls Claude only with `--yes`.
+`rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role, and it keeps rows you added by hand when they do not match a cached application. A note on a blank-role row is attached to the most recent role at that company. `--dry-run` prints row counts, statuses, follow-ups due, and drop reasons, and it does not write the sheet. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend. It calls Claude only with `--yes`.
+
+Set `USER_NAME` to your own name so sent mail is not stored as a company. The address comes from `OWNER_EMAIL`, or from the Gmail profile when a live rebuild has no `OWNER_EMAIL`. Neither value is hardcoded.
 
 `backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced. "Today" is the calendar date in `TRACKER_TIMEZONE` (or `TZ` if that is unset), default `America/New_York`, not UTC.
 

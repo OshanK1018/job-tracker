@@ -92,6 +92,221 @@ def test_last_update_uses_the_tracker_timezone():
     assert apps[0].last_update == date(2026, 12, 4)
 
 
+def test_one_word_role_does_not_match_a_longer_title():
+    from job_tracker.normalize import roles_similar
+
+    assert roles_similar("IT Support", "IT Support Specialist")
+    assert not roles_similar("Designer", "Interior Designer")
+    assert not roles_similar("Nurse", "Nurse Practitioner")
+
+
+def test_registrable_domain_covers_subdomains_and_keeps_sofi_separate():
+    from job_tracker.quality import is_non_job, registrable_domain
+
+    assert registrable_domain("m.sofi.org") == "sofi.org"
+    assert registrable_domain("m.sofi.org") != "sofi.com"
+    assert "sofi.org" in DEFAULT_DENY_DOMAINS
+    assert "chase.com" in DEFAULT_DENY_DOMAINS
+    promo = message(from_addr="SoFi <hello@m.sofi.org>", subject="Your rewards")
+    assert is_non_job(promo, classification(), set(DEFAULT_DENY_DOMAINS)) == "denylist"
+    card = message(
+        from_addr="Card <offers@insideapple.apple.com>",
+        subject="Your Apple Card application",
+        body="Your application for the card was received.",
+    )
+    assert is_non_job(card, classification(), set(DEFAULT_DENY_DOMAINS)) == "denylist"
+    marketing = message(
+        from_addr="Target <deals@em.target.com>",
+        subject="Shop now",
+        body="Unsubscribe from these offers. 20% off.",
+    )
+    assert is_non_job(marketing, classification(), set()) == "promo_sender"
+    job = message(
+        from_addr="Greenhouse <no-reply@us.greenhouse-mail.io>",
+        subject="Thank you for applying",
+        body="We received your application.",
+    )
+    assert is_non_job(job, classification(), set(DEFAULT_DENY_DOMAINS)) == ""
+
+
+def test_agent_names_collapse_to_the_brand():
+    from job_tracker.quality import resolve_company_and_source
+
+    first = resolve_company_and_source(
+        message(),
+        "Alex Example - State Farm Agent",
+        "Email",
+    )
+    second = resolve_company_and_source(
+        message(),
+        "State Farm Agent Alex Example",
+        "Email",
+    )
+    third = resolve_company_and_source(message(), "State Farm", "Email")
+    assert first[0] == second[0] == third[0] == "State Farm"
+    items = [
+        (
+            message(id="m1", date=dt("2026-10-01")),
+            classification(company="Alex Example - State Farm Agent", status=Status.APPLIED),
+        ),
+        (
+            message(id="m2", date=dt("2026-11-01"), thread_id="t2"),
+            classification(company="State Farm Agent Alex Example", status=Status.REJECTED),
+        ),
+    ]
+    prepared = []
+    for email, label in items:
+        company, source = resolve_company_and_source(email, label.company, label.source)
+        prepared.append((email, label.model_copy(update={"company": company, "source": source})))
+    apps = merge_applications(prepared)
+    assert len(apps) == 1
+    assert apps[0].company == "State Farm"
+    assert apps[0].status == Status.REJECTED
+
+
+def test_sent_mail_and_the_user_name_are_not_a_company():
+    sent = message(
+        from_addr="Alex Example <alex@example.com>",
+        label_ids=["SENT"],
+        subject="Web Developer application — Alex Example",
+    )
+    reason = is_non_job(
+        sent,
+        classification(company="Alex Example"),
+        set(),
+        owner_email="alex@example.com",
+    )
+    assert reason == "sent"
+    kept = message(from_addr="Jobs <jobs@northwind.example>")
+    assert (
+        is_non_job(
+            kept,
+            classification(company="Alex Example"),
+            set(),
+            user_name="Alex Example",
+        )
+        == "user_name"
+    )
+
+
+def test_board_sender_does_not_become_the_company():
+    from job_tracker.quality import resolve_company_and_source
+
+    email = message(
+        from_addr="Indeed Apply <jobs@indeed.com>",
+        subject="Your application to Northwind Labs",
+        body="You applied to Web Developer at Northwind Labs.",
+    )
+    company, source = resolve_company_and_source(email, "Indeed Apply", "Email")
+    assert company == "Northwind Labs"
+    assert source == "Indeed"
+    unknown, source = resolve_company_and_source(
+        message(from_addr="Alex Example <alex@ziprecruiter.com>", subject="Hello"),
+        "Alex Example @ ZipRecruiter",
+        "Email",
+    )
+    assert unknown == "Unknown (ZipRecruiter)"
+    assert source == "ZipRecruiter"
+
+
+def test_role_fragment_is_cleared():
+    from job_tracker.quality import sanitize_role
+
+    assert sanitize_role("purpose of applying for a") is None
+    assert sanitize_role("IT Support Specialist") == "IT Support Specialist"
+
+
+def test_rebuild_dry_run_prints_counts_without_writing(tmp_path):
+    from job_tracker.constants import LOGIC_VERSION
+    from job_tracker.store import Store
+
+    store = Store(tmp_path / "cache.sqlite")
+    email = message(
+        id="m1",
+        from_addr="News <deals@em.target.com>",
+        subject="Shop now",
+        body="Unsubscribe. 20% off rewards.",
+    )
+    kept = message(
+        id="m2",
+        thread_id="t2",
+        from_addr="Greenhouse <no-reply@us.greenhouse-mail.io>",
+        subject="Thank you for applying",
+        body="We received your application.",
+        date=dt("2026-11-01"),
+    )
+    store.save_message(email)
+    store.save_message(kept)
+    store.save_classification(
+        email.id,
+        classification(company="Target", status=Status.APPLIED),
+        LOGIC_VERSION,
+    )
+    store.save_classification(
+        kept.id,
+        classification(company="Northwind Labs", status=Status.APPLIED),
+        LOGIC_VERSION,
+    )
+    store.close()
+
+    class Boom:
+        def write_rows(self, rows):
+            raise AssertionError("dry run wrote the sheet")
+
+    from job_tracker.config import Settings
+    from job_tracker.pipeline import run_rebuild
+
+    stats = run_rebuild(
+        Settings(database_path=tmp_path / "cache.sqlite"),
+        since=date(2026, 10, 20),
+        today=date(2026, 12, 4),
+        sheets=Boom(),
+        store=Store(tmp_path / "cache.sqlite"),
+        dry_run=True,
+    )
+    assert stats.claude_calls == 0
+    assert stats.applications == 1
+    assert stats.status_counts["applied"] == 1
+    assert stats.drops.get("denylist", 0) == 1
+
+
+def test_manual_rows_are_kept_and_blank_notes_attach_once():
+    from job_tracker.constants import SHEET_HEADERS
+    from job_tracker.models import Application
+    from job_tracker.pipeline import _unmatched_rows
+    from job_tracker.sheets import application_to_row, copy_notes_onto
+
+    recent = Application(
+        company="Northwind Labs",
+        role="Web Developer",
+        status=Status.APPLIED,
+        last_update=date(2026, 11, 2),
+        key="a",
+    )
+    older = Application(
+        company="Northwind Labs",
+        role="Nurse",
+        status=Status.APPLIED,
+        last_update=date(2026, 10, 1),
+        key="b",
+    )
+    blank = application_to_row(
+        Application(company="Northwind Labs", role="", status=Status.APPLIED, notes="general note", key="c"),
+        date(2026, 12, 4),
+    )
+    manual = application_to_row(
+        Application(company="Marble Education", role="Teacher", status=Status.APPLIED, notes="mine", key="d"),
+        date(2026, 12, 4),
+    )
+    existing = [list(SHEET_HEADERS), blank, manual]
+    copy_notes_onto([recent, older], existing)
+    assert recent.notes == "general note"
+    assert older.notes == ""
+    extra = _unmatched_rows(existing, [recent, older], date(2026, 12, 4), 10)
+    assert len(extra) == 1
+    assert extra[0][0] == "Marble Education"
+
+
 def test_date_applied_can_precede_since_when_the_thread_started_earlier():
     early = message(id="m1", date=dt("2026-09-01"), thread_id="t1")
     later = message(id="m2", date=dt("2026-11-01"), thread_id="t1")

@@ -27,16 +27,22 @@ def roles_similar(left: str | None, right: str | None) -> bool:
     """True when two titles are the same job with a small wording difference."""
     a = normalize_role(left)
     b = normalize_role(right)
-    if not a or not b:
-        return False
-    if a == b or a in b or b in a:
+    if not a or not b or (a != b and (len(a.split()) < 2 or len(b.split()) < 2)):
+        return a == b and bool(a)
+    if a == b:
         return True
     left_words = set(a.split())
     right_words = set(b.split())
-    if not left_words or not right_words:
+    if min(len(left_words), len(right_words)) < 2:
         return False
+    if len(left_words) <= len(right_words):
+        shorter, longer = left_words, right_words
+    else:
+        shorter, longer = right_words, left_words
+    if shorter <= longer:
+        return True
     shared = len(left_words & right_words)
-    return shared / min(len(left_words), len(right_words)) >= 0.8
+    return shared >= 2 and shared / min(len(left_words), len(right_words)) >= 0.8
 
 
 def application_key(company: str, role: str | None, thread_id: str = "") -> str:
