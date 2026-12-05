@@ -19,7 +19,7 @@ This repo is public. It does not contain API keys, OAuth secrets, tokens, or rea
 - Google has no drafts-only scope. `gmail.compose` is what the drafts API requires, and the consent screen may mention sending. This program never calls send, trash, modify, or delete. The only write is `drafts.create`.
 - Mail bodies are sent to Anthropic only when a message is not handled by the local rules, and only the first 4,000 characters. Results are cached in local sqlite by Gmail message id so a rerun does not classify the same message again.
 - `.env`, `token*.json`, `credentials*.json`, `data/`, and `*.csv` are gitignored. Do not publish the spreadsheet.
-- `data/job_tracker.sqlite` stores full email bodies and classifications on this machine so a backfill can resume. It is gitignored. Do not commit it or copy it anywhere public. Bump `FETCH_CACHE_VERSION` in `job_tracker/constants.py` when the Gmail parser changes; cached bodies from an older version are downloaded again.
+- `data/job_tracker.sqlite` stores full email bodies and classifications on this machine so a backfill can resume. It is gitignored. Do not commit it or copy it anywhere public. Bump `FETCH_CACHE_VERSION` in `job_tracker/constants.py` when the Gmail parser changes; cached bodies from an older version are downloaded again. `LOGIC_VERSION` is separate and is what would force Claude to reclassify.
 - GitHub Actions logs for a public repo are public. `followups` prints only counts when `CI` or `GITHUB_ACTIONS` is set, and when you pass `--quiet`. The daily workflow passes `--quiet`. Do not log subjects, bodies, addresses, company names, roles, or draft text.
 
 ## Setup
@@ -95,7 +95,11 @@ uv run job-tracker sync
 uv run job-tracker followups --dry-run
 uv run job-tracker followups
 uv run job-tracker followups --quiet
+uv run job-tracker rebuild-sheet
+uv run job-tracker classify-ambiguous
 ```
+
+`rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend. It calls Claude only with `--yes`.
 
 `backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced. "Today" is the calendar date in `TRACKER_TIMEZONE` (or `TZ` if that is unset), default `America/New_York`, not UTC.
 
