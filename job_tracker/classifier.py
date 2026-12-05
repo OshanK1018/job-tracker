@@ -1,5 +1,6 @@
 from typing import Protocol
 
+from job_tracker.config import DEFAULT_ANTHROPIC_MODEL
 from job_tracker.constants import LOGIC_VERSION, MAX_BODY_CHARS
 from job_tracker.errors import ClassificationError
 from job_tracker.models import Classification, EmailMessage, RuleHints, Status
@@ -8,11 +9,18 @@ from job_tracker.store import Store
 
 _EMPTY = {"", "unknown", "n/a", "na", "none", "null"}
 
+# Sonnet 5.5 thinks unless asked not to, and max_tokens includes that thinking.
+# between_tools is the lowest setting; pair it with low effort. 1024 leaves room
+# for a short thinking update plus the tool JSON. See the Sonnet 5.5 migration guide.
+MAX_OUTPUT_TOKENS = 1024
+
 CLASSIFY_TOOL = {
     "name": "record_classification",
     "description": "Record the classification for one job-application email.",
+    "strict": True,
     "input_schema": {
         "type": "object",
+        "additionalProperties": False,
         "properties": {
             "company": {"type": "string", "description": "Employer. Empty if the body does not state it."},
             "role": {"type": "string", "description": "Job title. Empty if the body does not state it."},
@@ -30,14 +38,25 @@ CLASSIFY_TOOL = {
 FOLLOWUP_TOOL = {
     "name": "record_followup",
     "description": "Record a follow-up email draft. Do not send it.",
+    "strict": True,
     "input_schema": {
         "type": "object",
+        "additionalProperties": False,
         "properties": {
             "subject": {"type": "string"},
             "body": {"type": "string"},
         },
         "required": ["subject", "body"],
     },
+}
+
+# Sonnet 5.5 rejects tool_choice type "tool" and "any". auto + strict is the documented path.
+TOOL_CHOICE_AUTO = {"type": "auto"}
+REQUEST_SAMPLING = {
+    "max_tokens": MAX_OUTPUT_TOKENS,
+    "thinking": {"type": "between_tools"},
+    "output_config": {"effort": "low"},
+    "tool_choice": TOOL_CHOICE_AUTO,
 }
 
 SYSTEM_PROMPT = """You classify one job-application email for a personal tracker.
@@ -51,7 +70,8 @@ rejected: the employer declined, filled the role, or moved on with other people.
 interview: they invite the person to a screen, call, or interview.
 needs_action: they ask for a form, assessment, document, or reply.
 Leave company and role empty when the body does not state them. Do not invent them.
-confidence is from 0 to 1. reason is one short sentence about the body."""
+confidence is from 0 to 1. reason is one short sentence about the body.
+Call the record_classification tool exactly once. Do not answer with only prose."""
 
 
 class LLMClient(Protocol):
@@ -135,44 +155,129 @@ def tool_input(message: object, name: str) -> dict:
     raise ClassificationError("Model response did not include the expected tool output.")
 
 
+class ModelRequestError(ClassificationError):
+    """The model id or request shape was rejected. Do not fall back or retry."""
+
+
 class AnthropicClassifier:
     def __init__(self, client: object, model: str):
         self._client = client
         self._model = model
 
     def classify(self, email: EmailMessage, hints: RuleHints) -> Classification:
-        # Messages.create() rejects temperature, top_p, and top_k (TypeError).
-        # Current models do not use those sampling parameters. Do not add them back.
-        message = self._client.messages.create(
-            model=self._model,
-            max_tokens=400,
-            system=SYSTEM_PROMPT,
-            tools=[CLASSIFY_TOOL],
-            tool_choice={"type": "tool", "name": "record_classification"},
-            messages=[{"role": "user", "content": build_user_prompt(email, hints)}],
+        # No temperature/top_p/top_k: the SDK and current models reject them.
+        user = (
+            "Call the record_classification tool exactly once. Do not answer with only prose.\n\n"
+            + build_user_prompt(email, hints)
         )
-        classification = classification_from_payload(
-            tool_input(message, "record_classification"),
-            hints,
-        )
-        return apply_body_guard(email, classification)
+        for _attempt in range(2):
+            try:
+                message = self._create(
+                    system=SYSTEM_PROMPT,
+                    tools=[CLASSIFY_TOOL],
+                    messages=[{"role": "user", "content": user}],
+                )
+                payload = tool_input(message, "record_classification")
+                classification = classification_from_payload(payload, hints)
+            except ModelRequestError:
+                raise
+            except ClassificationError:
+                continue
+            return apply_body_guard(email, classification)
+        return apply_body_guard(email, rules_fallback(email, hints))
 
     def write_followup(self, prompt: str) -> tuple[str, str]:
-        message = self._client.messages.create(
-            model=self._model,
-            max_tokens=400,
-            tools=[FOLLOWUP_TOOL],
-            tool_choice={"type": "tool", "name": "record_followup"},
-            messages=[{"role": "user", "content": prompt}],
-        )
-        payload = tool_input(message, "record_followup")
-        subject = " ".join(str(payload.get("subject") or "").split())
-        body = str(payload.get("body") or "").strip()
-        if not body:
-            raise ClassificationError("Model returned an empty follow-up draft.")
-        if not subject:
-            subject = "Following up on my application"
-        return subject, body
+        user = "Call the record_followup tool exactly once. Do not answer with only prose.\n\n" + prompt
+        for _attempt in range(2):
+            try:
+                message = self._create(
+                    tools=[FOLLOWUP_TOOL],
+                    messages=[{"role": "user", "content": user}],
+                )
+                payload = tool_input(message, "record_followup")
+                subject = " ".join(str(payload.get("subject") or "").split())
+                body = str(payload.get("body") or "").strip()
+                if not body:
+                    raise ClassificationError("Model returned an empty follow-up draft.")
+                if not subject:
+                    subject = "Following up on my application"
+                return subject, body
+            except ModelRequestError:
+                raise
+            except ClassificationError:
+                continue
+        return followup_fallback(prompt)
+
+    def _create(self, **kwargs):
+        try:
+            return self._client.messages.create(model=self._model, **REQUEST_SAMPLING, **kwargs)
+        except ModelRequestError:
+            raise
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if status in {400, 404} or type(exc).__name__ in {"NotFoundError", "BadRequestError"}:
+                raise ModelRequestError(_model_error_message(exc, self._model)) from exc
+            raise
+
+
+def rules_fallback(email: EmailMessage, hints: RuleHints) -> Classification:
+    """Use the body-language label when the model does not return a tool call."""
+    from job_tracker.rules import detect_body_status
+
+    status = hints.body_status
+    reason = hints.body_reason
+    if status is None:
+        status, reason = detect_body_status(email.body)
+    if status is None:
+        status = Status.NEEDS_ACTION
+        reason = "The model did not return a tool call, and the body had no decisive status."
+    else:
+        reason = reason or "Rules label; the model did not return a tool call."
+    return Classification(
+        company=hints.company,
+        role=hints.role,
+        status=status,
+        confidence=0.55,
+        reason=reason,
+        method="fallback",
+        source=hints.source or "Email",
+    )
+
+
+def followup_fallback(prompt: str) -> tuple[str, str]:
+    company = _prompt_field(prompt, "Company") or "the company"
+    role = _prompt_field(prompt, "Role")
+    if role and role.lower() != "unknown":
+        subject = f"Following up on my {role} application"
+        role_phrase = f"the {role} role"
+    else:
+        subject = f"Following up on my application to {company}"
+        role_phrase = "the open role"
+    body = (
+        "Hello,\n\n"
+        f"I applied for {role_phrase} at {company}. "
+        "I am still interested and wanted to ask if you need anything else from me.\n\n"
+        "Thank you for your time."
+    )
+    return subject, body
+
+
+def _prompt_field(prompt: str, label: str) -> str:
+    prefix = f"{label}:"
+    for line in prompt.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+    return ""
+
+
+def _model_error_message(exc: BaseException, model: str) -> str:
+    status = getattr(exc, "status_code", "")
+    return (
+        f"Claude rejected model {model!r} ({type(exc).__name__} {status}). {exc} "
+        f"The default is {DEFAULT_ANTHROPIC_MODEL}. Set ANTHROPIC_MODEL to a current id. "
+        "See https://platform.claude.com/docs/en/models/overview and "
+        "https://platform.claude.com/docs/en/about-claude/model-deprecations."
+    )
 
 
 def classify_email(
@@ -194,7 +299,8 @@ def classify_email(
         result = decision.classification
     else:
         result = apply_body_guard(email, llm.classify(email, decision.hints))
-    store.save_classification(email.id, result, LOGIC_VERSION)
+    if result.method != "fallback":
+        store.save_classification(email.id, result, LOGIC_VERSION)
     return result
 
 

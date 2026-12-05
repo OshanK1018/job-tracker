@@ -141,21 +141,24 @@ def test_anthropic_classifier_reads_tool_output_and_guards_rejections():
         },
         "record_classification",
     )
-    classifier = AnthropicClassifier(client, "claude-sonnet-4-5")
+    classifier = AnthropicClassifier(client, "claude-sonnet-5-5")
     email = message(
         subject="Thank you for your interest",
         body="We regret to inform you that the position has been filled.",
     )
     result = classifier.classify(email, RuleHints(source="Ashby"))
     assert result.status == Status.REJECTED
-    assert client.messages.kwargs["model"] == "claude-sonnet-4-5"
-    assert client.messages.kwargs["tool_choice"]["name"] == "record_classification"
+    assert client.messages.kwargs["model"] == "claude-sonnet-5-5"
+    assert client.messages.kwargs["tool_choice"] == {"type": "auto"}
+    assert client.messages.kwargs["thinking"] == {"type": "between_tools"}
+    assert client.messages.kwargs["output_config"] == {"effort": "low"}
+    assert client.messages.kwargs["tools"][0]["strict"] is True
     assert "position has been filled" in client.messages.kwargs["messages"][0]["content"]
 
 
 def test_anthropic_followup_parser():
     client = _Client({"subject": "Checking in", "body": "Hello there."}, "record_followup")
-    classifier = AnthropicClassifier(client, "claude-sonnet-4-5")
+    classifier = AnthropicClassifier(client, "claude-sonnet-5-5")
     subject, body = classifier.write_followup("write a draft")
     assert subject == "Checking in"
     assert body == "Hello there."

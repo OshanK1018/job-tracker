@@ -100,6 +100,7 @@ def _print_stats(stats: SyncStats) -> None:
         f"Gmail gets {stats.messages_fetched}. Excluded {stats.excluded}. "
         f"Cached classifications {stats.cached}. "
         f"Rules {stats.classified_rules}. Model {stats.classified_llm}. "
+        f"Fallbacks {stats.classified_fallback}. "
         f"Dropped without a company {stats.dropped_without_company}. "
         f"Applications in this batch {stats.applications}."
     )

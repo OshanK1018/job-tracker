@@ -184,6 +184,26 @@ def test_batch_saves_successes_before_retrying_a_rate_limit(tmp_path):
     store.close()
 
 
+def test_rate_limit_counter_resets_after_a_successful_batch():
+    """max_attempts=1 would stop the second message if the first hit was remembered."""
+    delays: list[float] = []
+    gets = {
+        "m1": _Flaky(1, _payload("m1")),
+        "m2": _Flaky(1, _payload("m2")),
+    }
+    messages = _Messages(_Flaky(0, {"messages": []}), gets)
+    client = GmailClient(
+        _Service(messages),
+        sleep=delays.append,
+        throttle_seconds=0,
+        batch_size=1,
+        max_attempts=1,
+    )
+    found = client.get_messages(["m1", "m2"])
+    assert [email.id for email in found] == ["m1", "m2"]
+    assert delays == [60, 60]
+
+
 def test_quota_text_without_json_reason_is_a_rate_limit():
     resp = _Resp()
     resp.status = 403

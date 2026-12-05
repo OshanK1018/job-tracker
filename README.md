@@ -61,7 +61,7 @@ pip install -e ".[dev]"
 
 ### 3. Anthropic
 
-Create an API key in the Anthropic console. Classifications and follow-up drafts use it. The default model is `claude-sonnet-4-5`. Set `ANTHROPIC_MODEL` to change it.
+Create an API key in the Anthropic console. Classifications and follow-up drafts use it. The default model is `claude-sonnet-5-5`. `claude-sonnet-4-5` was retired on 2026-11-30. Set `ANTHROPIC_MODEL` to change it. If Claude twice returns no tool call, that email is labeled from the body and not cached. `FALLBACK_ABORT_AFTER` (default 3) stops the run after that many of those emails in a row. See the [models overview](https://platform.claude.com/docs/en/models/overview) and [deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations).
 
 ### 4. Environment
 
@@ -74,7 +74,7 @@ Fill in:
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `ANTHROPIC_API_KEY` | yes, for sync and for creating drafts | Claude API key |
-| `ANTHROPIC_MODEL` | no | Defaults to `claude-sonnet-4-5` |
+| `ANTHROPIC_MODEL` | no | Defaults to `claude-sonnet-5-5` |
 | `GOOGLE_CREDENTIALS_PATH` | yes, until a token exists | Desktop OAuth client JSON |
 | `GOOGLE_TOKEN_PATH` | created for you | Refresh token from the browser login |
 | `SHEET_ID` | yes | Spreadsheet id |

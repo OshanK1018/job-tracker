@@ -225,3 +225,37 @@ def test_cached_messages_are_classified_before_a_quota_failure(tmp_path):
     assert saved.status == Status.APPLIED
     assert store.get_meta("last_sync") is None
     store.close()
+
+
+class _SheetsExplode(_Sheets):
+    def write_rows(self, rows):
+        raise RuntimeError("sheet tab is missing")
+
+
+def test_sheet_write_failure_keeps_the_gmail_error(tmp_path):
+    store = Store(tmp_path / "mail.sqlite")
+    cached = message(
+        id="cached-1",
+        thread_id="t-cached",
+        from_addr="no-reply@ziprecruiter.com",
+        subject='Your "Web Developer" application is complete',
+        body="Your application at Northwind Labs! is on its way.",
+    )
+    store.save_message(cached)
+    try:
+        run_backfill(
+            Settings(),
+            date(2026, 10, 20),
+            today=date(2026, 12, 4),
+            gmail=_StopAfterCache(),
+            sheets=_SheetsExplode(),
+            llm=_CrashOnSecond(),
+            store=store,
+        )
+    except HttpError as exc:
+        notes = getattr(exc, "__notes__", [])
+    else:
+        raise AssertionError("expected the Gmail error")
+    assert any("sheet" in note for note in notes)
+    assert store.get_classification("cached-1", LOGIC_VERSION) is not None
+    store.close()
