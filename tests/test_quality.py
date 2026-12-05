@@ -361,6 +361,215 @@ def test_company_suffix_on_a_role_merges_with_the_blank_row():
     assert apps[0].company == "State Farm"
 
 
+def test_cached_employer_beats_a_smashed_domain_and_webmail_still_counts():
+    from job_tracker.pipeline import prepare_pairs
+    from job_tracker.quality import extract_sent_employer
+
+    smashed = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="jobs@cedarpinepestcontrol.example",
+        subject="Technician application — Alex Example",
+        label_ids=["SENT"],
+    )
+    company, _role = extract_sent_employer(
+        smashed,
+        classification(company="Cedar Pine Pest Control"),
+        user_name="Alex Example",
+        owner_email="alex@example.com",
+    )
+    assert company == "Cedar Pine Pest Control"
+
+    home_care = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="jobs@homecareny.example",
+        subject="Aide application — Alex Example",
+        label_ids=["SENT"],
+    )
+    company, _role = extract_sent_employer(
+        home_care,
+        classification(company="Northwind Home Care Agency"),
+        user_name="Alex Example",
+        owner_email="alex@example.com",
+    )
+    assert company == "Northwind Home Care Agency"
+
+    bare_domain = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="jobs@cedarpinepestcontrol.example",
+        subject="Technician application — Alex Example",
+        label_ids=["SENT"],
+    )
+    company, _role = extract_sent_employer(
+        bare_domain,
+        classification(company="Alex Example"),
+        user_name="Alex Example",
+        owner_email="alex@example.com",
+    )
+    assert company == "Cedar Pine Pest Control"
+
+    webmail = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Sam Person <sam@yahoo.com>",
+        subject="Hello",
+        body="Resume attached.",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [(webmail, classification(company="Harbor Law", role="Receptionist"))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert len(pairs) == 1
+    assert pairs[0][1].company == "Harbor Law"
+
+
+def test_craigslist_is_a_source_and_staffing_uses_the_real_employer():
+    from job_tracker.pipeline import prepare_pairs
+
+    sent = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Reply <post@job.craigslist.org>",
+        subject="Web Developer application — Alex Example",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [(sent, classification(company="Harbor Law", role="Web Developer"))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert pairs[0][1].company == "Harbor Law"
+    assert pairs[0][1].source == "Craigslist"
+
+    unknown = message(
+        id="m9",
+        thread_id="t9",
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Reply <post@reply.craigslist.org>",
+        subject="Hello",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [(unknown, classification(company="Alex Example", role=None))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert pairs[0][1].company == "Unknown (Craigslist)"
+    assert pairs[0][1].source == "Craigslist"
+
+    staffing = message(
+        id="m8",
+        thread_id="t8",
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Riley Quinn <riley@phaxis.com>",
+        subject="Web Developer application — Alex Example",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [(staffing, classification(company="Northwind Labs", role="Web Developer"))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert pairs[0][1].company == "Northwind Labs"
+    assert "Phaxis" not in pairs[0][1].company
+
+    relay = message(
+        id="m7",
+        thread_id="t7",
+        from_addr="Northwind Labs <jobs@phaxis.com>",
+        subject="Your application",
+        body="We received your application.",
+    )
+    pairs = prepare_pairs([(relay, classification(company="Phaxis", role="Web Developer"))], set())
+    assert pairs[0][1].company == "Northwind Labs"
+
+    listing = message(
+        id="m6",
+        thread_id="t6",
+        from_addr="Craigslist <jobs@job.craigslist.org>",
+        subject="New posting",
+        body="A local posting.",
+    )
+    pairs = prepare_pairs([(listing, classification(company="Craigslist", role=None))], set())
+    assert pairs[0][1].company == "Unknown (Craigslist)"
+    assert pairs[0][1].source == "Craigslist"
+
+
+def test_sentence_company_falls_back_and_roles_lose_boilerplate():
+    from job_tracker.pipeline import prepare_pairs
+    from job_tracker.quality import sanitize_role
+
+    email = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Cedar Dental <jobs@cedardental.example>",
+        subject="Hello",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [
+            (
+                email,
+                classification(
+                    company="Please see the attached resume",
+                    role="the Software Engineering Intern role",
+                ),
+            )
+        ],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert pairs[0][1].company == "Cedar Dental"
+    assert pairs[0][1].role == "Software Engineering Intern"
+    assert sanitize_role("the C++ Developer job was submitted successfully") == "C++ Developer"
+
+
+def test_surveys_are_dropped_and_a_webmail_person_is_not_the_company():
+    from job_tracker.pipeline import prepare_pairs
+
+    survey = message(
+        from_addr="Surveys <news@northwind.example>",
+        subject="Northwind Labs Candidate Experience Surveys",
+        body="Tell us about your interview. Unsubscribe.",
+    )
+    reason = is_non_job(
+        survey,
+        classification(company="Northwind Labs Candidate Experience Surveys"),
+        set(),
+    )
+    assert reason == "survey"
+    assert prepare_pairs([(survey, classification(company="Northwind Labs"))], set()) == []
+
+    signed = message(
+        id="m4",
+        thread_id="t4",
+        from_addr="Alex Example <alex@gmail.com>",
+        subject="Following up",
+        body="Hello\n\nThanks,\nAlex Example\nNorthwind Labs\n",
+    )
+    pairs = prepare_pairs(
+        [(signed, classification(company="Alex Example", role="Web Developer"))],
+        set(),
+    )
+    assert pairs[0][1].company == "Northwind Labs"
+
+    bare = message(
+        id="m5",
+        thread_id="t5",
+        from_addr="Alex Example <alex@outlook.com>",
+        subject="Following up",
+        body="Hello there.",
+    )
+    pairs = prepare_pairs(
+        [(bare, classification(company="Alex Example", role="Web Developer"))],
+        set(),
+    )
+    assert pairs[0][1].company == "Unknown"
+
+
 def test_ats_prefix_is_not_the_employer_and_role_keeps_parentheses():
     assert sanitize_company("MyWorkday T-Mobile") == "T-Mobile"
     assert sanitize_company("MyGreenhouse") is None

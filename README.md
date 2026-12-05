@@ -153,7 +153,7 @@ Confident local templates, when the body does not contradict them:
 - Handshake: `Application sent to {Company}`. Match and profile mail is dropped.
 - Indeed: `Indeed Application: {Role}`.
 - CareerPlug confirmations.
-- Your own sent mail: `{Role} application — {Name}`, or `Application for {Role} at {Company}`. The name is you, not the company. The company comes from the recipient, a `Company:` line, or that subject. A reply on a thread that is already tracked only updates the last activity.
+- Your own sent mail: `{Role} application — {Name}`, or `Application for {Role} at {Company}`. The name is you, not the company. A cached employer or a name in the subject or body wins over the To line. The recipient domain is a last resort. A reply on a thread that is already tracked only updates the last activity.
 - Workday: the company is often only the From local part, such as `acme@myworkday.com`. Status still comes from the model.
 
 Rows with no role are kept separate per Gmail thread so two Greenhouse applications at the same company are not collapsed. A later message on that thread that names the role updates the row. `Northwind Labs, Inc.` and `Northwind Labs` are the same company.

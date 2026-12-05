@@ -59,6 +59,7 @@ _ATS_DOMAINS = (
 _BOARD_NAMES = {
     "indeed.com": "Indeed",
     "ziprecruiter.com": "ZipRecruiter",
+    "craigslist.org": "Craigslist",
     "linkedin.com": "LinkedIn",
     "greenhouse.io": "Greenhouse",
     "greenhouse-mail.io": "Greenhouse",
@@ -146,6 +147,129 @@ _NOT_AN_EMPLOYER = {
     "greenhouse",
 }
 
+# Recruiting relays. The employer is the display name or the cached label, not the domain.
+_STAFFING_DOMAINS = ("phaxis.com",)
+
+# Longest-match words for a smashed domain label such as peaceofmindpestcontrol.
+_SMASH_WORDS = (
+    "academy",
+    "agency",
+    "and",
+    "associates",
+    "auto",
+    "body",
+    "care",
+    "cedar",
+    "center",
+    "centre",
+    "clinic",
+    "college",
+    "community",
+    "consulting",
+    "control",
+    "dental",
+    "design",
+    "east",
+    "education",
+    "electric",
+    "family",
+    "farm",
+    "finance",
+    "for",
+    "group",
+    "harbor",
+    "health",
+    "home",
+    "homes",
+    "hospital",
+    "house",
+    "insurance",
+    "lab",
+    "labs",
+    "law",
+    "legal",
+    "management",
+    "medical",
+    "mind",
+    "north",
+    "of",
+    "office",
+    "offices",
+    "partners",
+    "peace",
+    "pest",
+    "pine",
+    "properties",
+    "realty",
+    "school",
+    "services",
+    "shop",
+    "sign",
+    "south",
+    "staffing",
+    "studio",
+    "systems",
+    "the",
+    "university",
+    "valley",
+    "west",
+    "ny",
+    "nj",
+    "ca",
+    "tx",
+    "fl",
+)
+_SMASH_BY_LENGTH = tuple(sorted(set(_SMASH_WORDS), key=len, reverse=True))
+_SMASH_SMALL = {"of", "and", "the", "for"}
+_SMASH_UPPER = {"ny", "nj", "ca", "tx", "fl"}
+
+_CORP_WORDS = {
+    "inc",
+    "llc",
+    "ltd",
+    "corp",
+    "corporation",
+    "company",
+    "co",
+    "plc",
+    "agency",
+    "group",
+    "labs",
+    "lab",
+    "services",
+    "service",
+    "office",
+    "offices",
+    "shop",
+    "shops",
+    "center",
+    "centre",
+    "associates",
+    "partners",
+    "consulting",
+    "staffing",
+    "health",
+    "care",
+    "dental",
+    "law",
+    "clinic",
+    "school",
+    "college",
+    "university",
+    "hospital",
+    "studio",
+    "systems",
+    "solutions",
+    "incorporated",
+    "limited",
+    "enterprises",
+}
+
+_SENTENCE_MARK = re.compile(
+    r"[?!;]|(\b(i|we|please|thanks|thank|attached|submitted|looking|interested)\b)",
+    re.I,
+)
+
 _WEBMAIL_DOMAINS = frozenset(
     {
         "gmail.com",
@@ -208,6 +332,8 @@ def is_non_job(
     """Return a drop reason, or an empty string to keep the message."""
     if classification.is_application is False:
         return "not_job_related"
+    if _is_survey(email, classification):
+        return "survey"
     if is_sent_by_user(email, owner_email):
         return sent_standalone_reason(
             email,
@@ -258,7 +384,7 @@ def sent_standalone_reason(
     An empty string means the message can stand alone as an application.
     A reply on a thread that is already tracked is decided later, in batch.
     """
-    company, _role, in_text = extract_sent_employer(
+    company, _role = extract_sent_employer(
         email,
         classification,
         user_name=user_name,
@@ -266,7 +392,7 @@ def sent_standalone_reason(
     )
     if company:
         return ""
-    if _personal_webmail(email.to_addr) and not in_text:
+    if _personal_webmail(email.to_addr):
         return "webmail"
     if _same_party(classification.company or "", user_name, owner_email) or _names_the_sender(
         classification.company or "", email
@@ -281,31 +407,28 @@ def extract_sent_employer(
     *,
     user_name: str = "",
     owner_email: str = "",
-) -> tuple[str | None, str | None, bool]:
-    """Employer, role, and whether the employer was written in the subject or body."""
+) -> tuple[str | None, str | None]:
+    """Employer and role for one sent message.
+
+    A real cached label or a name written in the subject or body wins over the
+    To line. The recipient domain is only used when nothing else names an employer.
+    """
     subject = email.subject or ""
     body = email.body or ""
     text_company, text_role = _employer_in_application_text(subject, body)
-    role = text_role or _role_from_sent_subject(subject)
-    company = text_company
-    in_text = bool(text_company)
-    webmail = _personal_webmail(email.to_addr)
-    if not company and not webmail:
+    cached = _real_employer(classification.company, email, user_name=user_name, owner_email=owner_email)
+    written = _real_employer(text_company, email, user_name=user_name, owner_email=owner_email)
+    company = cached or written
+    if not company and not _message_board(email):
         company = _recipient_company(email.to_addr)
-    if not company and not (webmail and not in_text):
-        cached = sanitize_company(
-            classification.company,
-            user_name=user_name,
-            owner_email=owner_email,
-        )
-        if cached and not _names_the_sender(cached, email):
-            company = cached
-    company = _reject_owner_company(company, email, user_name=user_name, owner_email=owner_email)
-    if role and (_same_party(role, user_name, owner_email) or _names_the_sender(role, email)):
-        role = None
-    if company:
-        company = sanitize_company(company, user_name=user_name, owner_email=owner_email)
-    return company, role, in_text
+        company = _real_employer(company, email, user_name=user_name, owner_email=owner_email)
+    role = _sent_role(
+        text_role or _role_from_sent_subject(subject) or classification.role,
+        email,
+        user_name,
+        owner_email,
+    )
+    return company, role
 
 
 def _employer_in_application_text(subject: str, body: str) -> tuple[str | None, str | None]:
@@ -332,20 +455,144 @@ def _role_from_sent_subject(subject: str) -> str | None:
     return clean_capture(match.group(1))
 
 
+def _real_employer(
+    raw: str | None,
+    email: EmailMessage,
+    *,
+    user_name: str,
+    owner_email: str,
+) -> str | None:
+    cleaned = sanitize_company(raw, user_name=user_name, owner_email=owner_email)
+    if not cleaned or _looks_like_board(cleaned):
+        return None
+    if _same_party(cleaned, user_name, owner_email) or _names_the_sender(cleaned, email):
+        return None
+    return cleaned
+
+
+def _sent_role(raw: str | None, email: EmailMessage, user_name: str, owner_email: str) -> str | None:
+    role = sanitize_role(raw)
+    if not role:
+        return None
+    if _same_party(role, user_name, owner_email) or _names_the_sender(role, email):
+        return None
+    return role
+
+
 def _recipient_company(to_header: str) -> str | None:
+    """Display name first. A smashed domain is the last resort, and staffing relays skip it."""
+    staffing = _matches_domain(to_header, _STAFFING_DOMAINS)
+    webmail = _personal_webmail(to_header)
     display = _display_company(to_header)
     if display and display.lower() not in _GENERIC_RECIPIENT:
-        return display
-    domain = sender_domain(to_header)
-    if not domain or _personal_webmail(to_header):
+        if _looks_like_person(display) and (staffing or webmail):
+            display = None
+        else:
+            return _desmash_phrase(display) or display
+    if staffing or webmail or _matches_domain(to_header, tuple(_BOARD_NAMES)):
+        return None
+    return _company_from_domain(sender_domain(to_header))
+
+
+def _company_from_domain(domain: str) -> str | None:
+    if not domain:
         return None
     label = registrable_domain(domain).split(".")[0]
     if not label or label in _WEBMAIL_DOMAINS or label in {"gmail", "yahoo", "outlook", "hotmail"}:
         return None
-    words = [word.capitalize() for word in re.split(r"[-_]+", label) if word and not word.isdigit()]
-    if not words:
+    parts: list[str] = []
+    for chunk in re.split(r"[-_]+", label):
+        if not chunk or chunk.isdigit():
+            continue
+        parts.append(_desmash_token(chunk) or chunk.capitalize())
+    if not parts:
         return None
+    return " ".join(parts)
+
+
+def _desmash_phrase(text: str) -> str | None:
+    if " " in text:
+        return None
+    return _desmash_token(text)
+
+
+def _desmash_token(token: str) -> str | None:
+    parts = _split_smashed(re.sub(r"[^a-z0-9]", "", token.lower()))
+    if not parts:
+        return None
+    words: list[str] = []
+    for index, part in enumerate(parts):
+        if part in _SMASH_UPPER:
+            words.append(part.upper())
+        elif index > 0 and part in _SMASH_SMALL:
+            words.append(part)
+        else:
+            words.append(part.capitalize())
     return " ".join(words)
+
+
+def _split_smashed(token: str) -> list[str] | None:
+    if len(token) < 4:
+        return None
+    parts: list[str] = []
+    index = 0
+    while index < len(token):
+        match = ""
+        for word in _SMASH_BY_LENGTH:
+            if token.startswith(word, index):
+                match = word
+                break
+        if not match:
+            return None
+        parts.append(match)
+        index += len(match)
+    if len(parts) < 2:
+        return None
+    return parts
+
+
+def _matches_domain(header: str, domains: tuple[str, ...]) -> bool:
+    domain = sender_domain(header)
+    registered = registrable_domain(domain)
+    return any(registered == item or domain == item or domain.endswith("." + item) for item in domains)
+
+
+def _message_board(email: EmailMessage) -> str | None:
+    return _board_name(email.to_addr, "") or _board_name(email.from_addr, "")
+
+
+def _looks_like_person(name: str) -> bool:
+    words = name.split()
+    if len(words) != 2:
+        return False
+    if any(word.lower().strip(".") in _CORP_WORDS for word in words):
+        return False
+    return all(re.fullmatch(r"[A-Z][a-z]+(?:'[A-Z][a-z]+)?", word) for word in words)
+
+
+def _is_survey(email: EmailMessage, classification: Classification) -> bool:
+    blob = f"{email.subject}\n{classification.company or ''}\n{email.from_addr}".lower()
+    return "candidate experience survey" in blob
+
+
+def _signature_company(body: str, *skip: str) -> str | None:
+    match = re.search(
+        r"(?im)^(?:thank you|best regards|thanks|regards|sincerely|cheers|best)[,!]?\s*$",
+        body or "",
+    )
+    if not match:
+        return None
+    skipped = {item.lower() for item in skip if item}
+    for raw in (body or "")[match.end() :].splitlines():
+        line = raw.strip().strip("-").strip()
+        if not line or "@" in line or line.lower().startswith("http"):
+            continue
+        if line.lower() in skipped or _looks_like_person(line):
+            continue
+        cleaned = sanitize_company(line)
+        if cleaned and not _looks_like_person(cleaned):
+            return cleaned
+    return None
 
 
 def _personal_webmail(header: str) -> bool:
@@ -417,6 +664,9 @@ def select_applications(
         if result is None:
             drop("no_classification")
             continue
+        if _is_survey(email, result):
+            drop("survey")
+            continue
         if is_sent_by_user(email, owner_email):
             sent.append((email, result))
             continue
@@ -465,12 +715,13 @@ def select_applications(
 
     for email, result in sent:
         tracked = threads.get(email.thread_id) if email.thread_id else None
-        extracted, extracted_role, _in_text = extract_sent_employer(
+        extracted, extracted_role = extract_sent_employer(
             email,
             result,
             user_name=user_name,
             owner_email=owner_email,
         )
+        board = _message_board(email)
         reply = (
             tracked
             and tracked.company
@@ -493,13 +744,15 @@ def select_applications(
             continue
         company = (tracked.company if tracked and tracked.company else None) or extracted
         company = _reject_owner_company(company, email, user_name=user_name, owner_email=owner_email)
+        if not company and board:
+            company = f"Unknown ({board})"
         if not company:
             reason = sent_standalone_reason(email, result, user_name=user_name, owner_email=owner_email)
             drop(reason or "sent")
             continue
         role = _clean_role(extracted_role or (tracked.role if tracked else None) or result.role, company)
-        source = "Sent"
-        if tracked and tracked.source not in {"", "Email"}:
+        source = board or "Sent"
+        if not board and tracked and tracked.source not in {"", "Email"}:
             source = tracked.source
         incoming.append(
             (
@@ -549,10 +802,26 @@ def sanitize_company(
 
 
 def sanitize_role(raw: str | None) -> str | None:
-    text = _tidy_company(raw)
+    text = _clean_role_phrasing(_tidy_company(raw))
     if not text or _role_is_junk(text):
         return None
     return text
+
+
+def _clean_role_phrasing(text: str) -> str:
+    """'the Software Engineering Intern role' and a submitted-job sentence."""
+    if not text:
+        return ""
+    cleaned = text
+    for _ in range(3):
+        updated = re.sub(r"(?i)\s+was submitted successfully\.?$", "", cleaned).strip()
+        updated = re.sub(r"(?i)\s+has been submitted(?: successfully)?\.?$", "", updated).strip()
+        updated = re.sub(r"(?i)^the\s+", "", updated).strip()
+        updated = re.sub(r"(?i)\s+(?:role|position|job)$", "", updated).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
 
 
 def resolve_company_and_source(
@@ -564,7 +833,7 @@ def resolve_company_and_source(
     owner_email: str = "",
 ) -> tuple[str | None, str]:
     """Employer from the message. Boards stay in Source, not Company."""
-    board = _board_name(email.from_addr, raw_company or "")
+    board = _board_name(email.from_addr, raw_company or "") or _board_name(email.to_addr, raw_company or "")
     company = sanitize_company(
         raw_company,
         "" if board else email.from_addr,
@@ -581,9 +850,32 @@ def resolve_company_and_source(
         if employer and not _looks_like_board(employer):
             return employer, board
         return f"Unknown ({board})", board
+    if company and _personal_webmail(email.from_addr) and _looks_like_person(company):
+        sender_name, _addr = split_address(email.from_addr)
+        fallback = _signature_company(email.body, company, sender_name)
+        fallback = fallback or _company_from_domain(sender_domain(email.from_addr))
+        if fallback and not _looks_like_person(fallback):
+            return fallback, raw_source or "Email"
+        return "Unknown", raw_source or "Email"
+    if company and _is_staffing_brand(company, email.from_addr):
+        display = _display_company(email.from_addr)
+        if display and not _looks_like_person(display) and not _is_staffing_brand(display, email.from_addr):
+            return display, raw_source or "Email"
+        company = ""
     if company:
         return company, board or raw_source or "Email"
+    if _matches_domain(email.from_addr, _STAFFING_DOMAINS):
+        display = _display_company(email.from_addr)
+        if display and not _looks_like_person(display):
+            return display, raw_source or "Email"
     return None, raw_source or "Email"
+
+
+def _is_staffing_brand(company: str, header: str) -> bool:
+    if not _matches_domain(header, _STAFFING_DOMAINS):
+        return False
+    brand = _company_from_domain(sender_domain(header))
+    return bool(brand) and company.lower() == brand.lower()
 
 
 def ambiguous_for_model(email: EmailMessage, classification: Classification, denylist: set[str]) -> bool:
@@ -624,6 +916,8 @@ def _company_is_junk(text: str) -> bool:
         return True
     if ":" in text and len(text.split(":", 1)[1].split()) > 2:
         return True
+    if _SENTENCE_MARK.search(text):
+        return True
     return False
 
 
@@ -657,6 +951,8 @@ def _board_name(from_header: str, company: str) -> str | None:
         return "ZipRecruiter"
     if lowered.strip() in {"indeed", "indeed apply"} or "indeed apply" in lowered:
         return "Indeed"
+    if "craigslist" in lowered:
+        return "Craigslist"
     return None
 
 
