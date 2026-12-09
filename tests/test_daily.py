@@ -205,6 +205,69 @@ def test_daily_drafts_in_thread_and_the_command_prints_counts_only(tmp_path, mon
     assert "Nothing was sent." in printed.stdout
 
 
+def test_actions_store_keeps_headers_and_drops_bodies(tmp_path):
+    from helpers import message as make_message
+
+    full = Store(tmp_path / "full.sqlite", store_bodies=True)
+    email = make_message(
+        body="SECRET_BODY please do not persist",
+        subject="SECRET_SUBJECT about the role",
+        from_addr="Jobs <jobs@northwind.example>",
+        to_addr="Alex Example <alex@example.com>",
+    )
+    full.save_message(email)
+    full.close()
+    stripped = Store(tmp_path / "full.sqlite", store_bodies=False)
+    loaded = stripped.get_message(email.id)
+    assert loaded is not None
+    assert loaded.body == ""
+    assert loaded.subject == ""
+    assert loaded.from_addr == email.from_addr
+    assert loaded.to_addr == email.to_addr
+    assert loaded.thread_id == email.thread_id
+    assert "SECRET_BODY" not in stripped.path.read_bytes().decode("utf-8", errors="ignore")
+    stripped.close()
+
+
+def test_long_prompt_is_estimated_higher_and_sheet_total_wins(tmp_path):
+    from job_tracker.budget import estimate_input_tokens
+    from job_tracker.pipeline import _make_ledger
+
+    short = estimate_input_tokens("Hello")
+    long = estimate_input_tokens("x" * 200_000)
+    assert long > short
+    settings = Settings(
+        anthropic_model="claude-sonnet-5-5",
+        anthropic_input_usd_per_mtok=2,
+        anthropic_output_usd_per_mtok=10,
+        anthropic_max_usd_per_run=0.01,
+        database_path=tmp_path / "db.sqlite",
+    )
+    store = Store(tmp_path / "db.sqlite")
+    ledger = SpendLedger(store, settings, command="sync", today=TODAY)
+    assert ledger.allow(short) is True
+    assert ledger.allow(long) is False
+
+    class Meta:
+        def __init__(self):
+            self.values = {"total_usd": "1.250000", "last_sync": "2026-01-01"}
+
+        def read_meta(self):
+            return dict(self.values)
+
+        def write_meta(self, values):
+            self.values.update(values)
+
+    sheets = Meta()
+    priced = settings.model_copy(update={"anthropic_max_usd_per_run": 5})
+    seeded = _make_ledger(store, priced, "sync", TODAY, sheets)
+    assert seeded.total_usd == 1.25
+    usage = type("Usage", (), {"input_tokens": 1000, "output_tokens": 0})()
+    seeded.record_message(type("Message", (), {"usage": usage})())
+    assert float(sheets.values["total_usd"]) > 1.25
+    store.close()
+
+
 def test_auth_failure_message_omits_token_text_and_daily_exits_nonzero(monkeypatch):
     token = "ya29" + ".secret-token-value"
     err = google_auth_failure(RuntimeError(token))

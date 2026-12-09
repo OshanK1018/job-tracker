@@ -29,7 +29,7 @@ from job_tracker.models import Classification, EmailMessage
 from job_tracker.quality import ambiguous_for_model, parse_deny_domains
 from job_tracker.rules import route_email
 from job_tracker.sheets import application_to_row, applications_from_sheet, copy_notes_onto, merge_sheet_rows
-from job_tracker.store import Store
+from job_tracker.store import Store, open_store
 from job_tracker.tracker import merge_applications
 
 
@@ -62,6 +62,29 @@ def remember_since(store: Store, since: date) -> None:
     raw = store.get_meta("earliest_since")
     if raw is None or date.fromisoformat(raw) > since:
         store.set_meta("earliest_since", since.isoformat())
+
+
+def _make_ledger(store: Store, settings: Settings, command: str, today: date, sheets) -> SpendLedger:
+    sheet_total = 0.0
+    if sheets is not None and hasattr(sheets, "read_meta"):
+        raw = str(sheets.read_meta().get("total_usd") or "0")
+        try:
+            sheet_total = float(raw)
+        except ValueError:
+            sheet_total = 0.0
+
+    def publish(usd: float) -> None:
+        if sheets is not None and hasattr(sheets, "write_meta"):
+            sheets.write_meta({"total_usd": f"{usd:.6f}", "last_sync": today.isoformat()})
+
+    return SpendLedger(
+        store,
+        settings,
+        command=command,
+        today=today,
+        sheet_total=sheet_total,
+        on_total=publish,
+    )
 
 
 def _copy_usage(stats: SyncStats, llm: LLMClient) -> None:
@@ -122,7 +145,7 @@ def collect_messages(
     missing: list[str] = []
     for ref in refs:
         hit = store.get_message(ref["id"])
-        if hit is not None:
+        if hit is not None and _cached_message_is_usable(store, hit):
             consider(hit, True)
         else:
             missing.append(ref["id"])
@@ -132,6 +155,25 @@ def collect_messages(
         consider(message, False)
 
     gmail.get_messages(missing, on_message=on_message)
+
+
+def _publish_run_meta(sheets, store: Store, today: date) -> None:
+    if sheets is None or not hasattr(sheets, "write_meta"):
+        return
+    current = sheets.read_meta() if hasattr(sheets, "read_meta") else {}
+    try:
+        sheet_total = float(current.get("total_usd") or 0)
+    except ValueError:
+        sheet_total = 0.0
+    total = max(store.total_spend_usd(), sheet_total)
+    sheets.write_meta({"total_usd": f"{total:.6f}", "last_sync": today.isoformat()})
+
+
+def _cached_message_is_usable(store: Store, email: EmailMessage) -> bool:
+    """A header-only row is enough when its classification is already stored."""
+    if getattr(store, "store_bodies", True) or email.body:
+        return True
+    return store.get_classification(email.id, LOGIC_VERSION) is not None
 
 
 def _classify_one(
@@ -304,7 +346,7 @@ def run_sync(
 ) -> SyncStats:
     today = today or local_today(settings)
     own_store = store is None
-    store = store or Store(settings.database_path)
+    store = store or open_store(settings)
     try:
         since = resolve_since(
             store,
@@ -342,14 +384,14 @@ def run_followups(
 ) -> list[FollowupResult]:
     today = today or local_today(settings)
     own_store = store is None
-    store = store or Store(settings.database_path)
+    store = store or open_store(settings)
     try:
         call_model = (not dry_run) or with_text
         if sheets is None or (gmail is None and not dry_run):
             settings.require_for_followups(dry_run=dry_run and not with_text)
         sheets = sheets or build_sheets_client(settings)
         if call_model and llm is None and settings.anthropic_api_key:
-            llm = build_llm(settings, SpendLedger(store, settings, command="followups", today=today))
+            llm = build_llm(settings, _make_ledger(store, settings, "followups", today, sheets))
         elif not call_model:
             llm = None
         rows = sheets.read_rows()
@@ -360,12 +402,22 @@ def run_followups(
             settings.followup_quiet_days,
             settings.followup_redraft_days,
             limit=limit,
+            max_age_days=settings.followup_max_age_days,
         )
         results: list[FollowupResult] = []
         for app in due:
             contact = store.get_contact(app.key) or app.contact_email
             thread_id = app.thread_id
-            if not thread_id and not contact:
+            if thread_id and (gmail is not None or not dry_run):
+                if gmail is None:
+                    gmail = build_gmail_client(settings)
+            contact, rfc_message_id = _recipient_for_draft(
+                app,
+                contact,
+                gmail,
+                settings.owner_email,
+            )
+            if not contact:
                 results.append(_followup_row(app, today, dry_run=dry_run, skipped="no_address"))
                 continue
             text = _draft_text(app, today, llm, settings.user_name)
@@ -378,6 +430,7 @@ def run_followups(
                     subject=text.subject,
                     body=text.body,
                     thread_id=thread_id,
+                    message_id=rfc_message_id,
                 )
                 store.save_followup(app.key, today, draft_id)
             results.append(
@@ -394,6 +447,24 @@ def run_followups(
     finally:
         if own_store:
             store.close()
+
+
+def _recipient_for_draft(app, contact: str, gmail, owner_email: str) -> tuple[str, str]:
+    from job_tracker.followups import _usable_address, choose_reply_target
+    from job_tracker.mail import split_address
+    from job_tracker.quality import is_relay_domain
+
+    rfc_id = ""
+    if app.thread_id and gmail is not None and hasattr(gmail, "thread_reply_target"):
+        found, rfc_id = gmail.thread_reply_target(app.thread_id, owner_email)
+        if not contact:
+            contact = found
+    elif app.thread_id and gmail is not None and hasattr(gmail, "thread_metadata"):
+        found, rfc_id = choose_reply_target(gmail.thread_metadata(app.thread_id), owner_email)
+        if not contact:
+            contact = found
+    usable = _usable_address(contact, owner_email, split_address, is_relay_domain)
+    return usable, rfc_id
 
 
 def _followup_row(
@@ -451,13 +522,13 @@ def _run(
 ) -> SyncStats:
     today = today or local_today(settings)
     own_store = store is None
-    store = store or Store(settings.database_path)
+    store = store or open_store(settings)
     try:
         if gmail is None or sheets is None or llm is None:
             settings.require_for_sync()
         gmail = gmail or build_gmail_client(settings)
         sheets = sheets or build_sheets_client(settings)
-        llm = llm or build_llm(settings, SpendLedger(store, settings, command=command, today=today))
+        llm = llm or build_llm(settings, _make_ledger(store, settings, command, today, sheets))
         sheets.ensure_tab()
         remember_since(store, since)
         denylist = parse_deny_domains(settings.deny_domains)
@@ -529,6 +600,7 @@ def _run(
         )
         _copy_usage(stats, llm)
         store.set_meta("last_sync", today.isoformat())
+        _publish_run_meta(sheets, store, today)
         return stats
     finally:
         if own_store and close_store:
@@ -577,7 +649,7 @@ def run_rebuild(
     """Rewrite the sheet from sqlite. Does not call Claude."""
     today = today or local_today(settings)
     own_store = store is None
-    store = store or Store(settings.database_path)
+    store = store or open_store(settings)
     try:
         if since is None:
             raw = store.get_meta("earliest_since")
@@ -725,7 +797,7 @@ def run_daily(
     """Incremental sync, then a limited follow-up pass, then today's quiet list."""
     today = today or local_today(settings)
     own_store = store is None
-    store = store or Store(settings.database_path)
+    store = store or open_store(settings)
     try:
         stats = run_sync(
             settings,
@@ -755,7 +827,7 @@ def run_daily(
 
 def run_classify_ambiguous(settings: Settings, *, yes: bool, store: Store | None = None) -> SyncStats:
     own_store = store is None
-    store = store or Store(settings.database_path)
+    store = store or open_store(settings)
     try:
         denylist = parse_deny_domains(settings.deny_domains)
         pending = ambiguous_messages(store, denylist)
@@ -766,7 +838,7 @@ def run_classify_ambiguous(settings: Settings, *, yes: bool, store: Store | None
             raise JobTrackerError("Missing environment variable: ANTHROPIC_API_KEY")
         llm = build_llm(
             settings,
-            SpendLedger(store, settings, command="classify-ambiguous", today=local_today(settings)),
+            _make_ledger(store, settings, "classify-ambiguous", local_today(settings), None),
         )
         for email, _label in pending:
             classify_email(email, store=store, llm=llm, owner_email=settings.owner_email, ignore_cache=True)

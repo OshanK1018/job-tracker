@@ -18,7 +18,7 @@ from job_tracker.pipeline import (
     run_sync,
 )
 from job_tracker.quality import parse_deny_domains
-from job_tracker.store import Store
+from job_tracker.store import open_store
 
 app = typer.Typer(
     add_completion=False,
@@ -114,7 +114,7 @@ def _rebuild(since: str, dry_run: bool, replace: bool) -> None:
 
 def _classify_ambiguous(yes: bool) -> None:
     settings = Settings.from_env()
-    store = Store(settings.database_path)
+    store = open_store(settings)
     try:
         pending = ambiguous_messages(store, parse_deny_domains(settings.deny_domains))
     finally:
@@ -152,7 +152,7 @@ def daily(
 
 def _spend() -> None:
     settings = Settings.from_env()
-    store = Store(settings.database_path)
+    store = open_store(settings)
     try:
         rows = store.spend_summary()
     finally:

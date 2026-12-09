@@ -75,5 +75,5 @@ Later syncs classify only mail that is not already cached, and they stop when `A
 ## Next steps
 
 - Publish the Google OAuth app to Production, or plan to refresh the token every 7 days while it stays in Testing. A daily run cannot open a browser.
-- Keep the sqlite cache between GitHub Actions runs. The workflow uses Actions cache rather than a public artifact, because the database holds full message bodies. A cache miss re-reads about 14 days of mail and may spend Claude again, up to the per-run cap.
+- The daily database is encrypted with `DB_ENCRYPTION_KEY` before it is stored in Actions cache, and message bodies are not written in that mode. Actions cache is not private: a fork pull request can restore default-branch caches. CI does not use that cache key. If the encryption secret is missing, nothing is cached. A cache miss re-reads about 14 days of mail. The hidden Meta sheet keeps the lifetime spend total so the cap still holds.
 - Review the Follow-ups tab and send drafts by hand. The tool will not send them.

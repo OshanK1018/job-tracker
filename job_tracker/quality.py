@@ -301,6 +301,16 @@ _SENT_ROLE_AT = re.compile(r"(?i)\b(?:application|applying)\s+for\s+(.+?)\s+at\s
 _REPLY_SUBJECT = re.compile(r"(?i)^\s*(re|fw|fwd)\s*:")
 
 
+def is_relay_domain(domain: str) -> bool:
+    """ATS, job board, and staffing hosts are not people to write back to."""
+    host = (domain or "").lower().strip()
+    if not host:
+        return False
+    registered = registrable_domain(host)
+    domains = tuple(_ATS_DOMAINS) + tuple(_BOARD_NAMES) + tuple(_STAFFING_DOMAINS)
+    return any(registered == item or host == item or host.endswith("." + item) for item in domains)
+
+
 def parse_deny_domains(extra: str) -> set[str]:
     domains = {item.strip().lower().lstrip("@") for item in extra.split(",") if item.strip()}
     return set(DEFAULT_DENY_DOMAINS) | domains

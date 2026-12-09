@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+# contents: read only. Fork pull_request jobs can restore default-branch
+# Actions caches. This workflow must not restore the daily database cache.
+# enable-cache is off so CI does not touch the Actions cache at all.
 permissions:
   contents: read
 
@@ -16,7 +19,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-          enable-cache: true
+          enable-cache: false
       - name: Install dependencies
         run: uv sync --frozen --extra dev
       - name: Ruff

@@ -83,6 +83,14 @@ def test_daily_workflow_passes_quiet():
     text = (ROOT / ".github" / "workflows" / "daily.yml").read_text(encoding="utf-8")
     assert "job-tracker daily" in text
     assert "0 13 * * *" in text
-    assert "actions/cache" in text
+    assert "job-tracker-private-db-" in text
+    assert "openssl enc -aes-256-cbc -pbkdf2" in text
+    assert "DB_ENCRYPTION_KEY" in text
+    assert 'STORE_BODIES: "false"' in text
     assert "upload-artifact" not in text
-    assert "followups --quiet" not in text
+    assert "not be cached" in text
+    assert "holds full message bodies" not in text
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "contents: read" in ci
+    assert "enable-cache: false" in ci
+    assert "job-tracker-private-db-" not in ci

@@ -257,7 +257,7 @@ class AnthropicClassifier:
         return followup_fallback(prompt)
 
     def _create(self, **kwargs):
-        if self.budget is not None and not self.budget.allow():
+        if self.budget is not None and not self.budget.allow(_request_input_tokens(kwargs)):
             raise BudgetStopped()
         try:
             message = self._client.messages.create(model=self._model, **REQUEST_SAMPLING, **kwargs)
@@ -274,6 +274,16 @@ class AnthropicClassifier:
         if self.budget is not None:
             self.budget.record_message(message)
         return message
+
+
+def _request_input_tokens(kwargs: dict) -> int:
+    from job_tracker.budget import estimate_input_tokens
+
+    parts = [str(kwargs.get("system") or "")]
+    for message in kwargs.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else ""
+        parts.append(str(content or ""))
+    return estimate_input_tokens("\n".join(parts))
 
 
 def rules_fallback(email: EmailMessage, hints: RuleHints) -> Classification:

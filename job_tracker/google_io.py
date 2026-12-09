@@ -333,6 +333,24 @@ class GmailClient:
             return delivered, [(message_id, exc) for message_id in message_ids if message_id not in done]
         return delivered, failed
 
+    def thread_reply_target(self, thread_id: str, owner_email: str = "") -> tuple[str, str]:
+        """Metadata only: a usable recipient and the latest RFC Message-ID."""
+        from job_tracker.followups import choose_reply_target
+
+        thread = self._execute(
+            lambda: (
+                self._service.users()
+                .threads()
+                .get(
+                    userId="me",
+                    id=thread_id,
+                    format="metadata",
+                    metadataHeaders=["From", "Reply-To", "Message-ID"],
+                )
+            )
+        )
+        return choose_reply_target(thread.get("messages") or [], owner_email)
+
     def create_draft(
         self,
         *,
@@ -398,6 +416,71 @@ class SheetsClient:
             self.write_rows(rows)
         finally:
             self._tab = previous
+
+    def read_meta(self) -> dict[str, str]:
+        try:
+            result = (
+                self._service.spreadsheets()
+                .values()
+                .get(spreadsheetId=self._spreadsheet_id, range="'Meta'!A:B")
+                .execute()
+            )
+        except Exception:
+            return {}
+        data: dict[str, str] = {}
+        for row in result.get("values", []):
+            if len(row) >= 2 and str(row[0]).strip():
+                data[str(row[0]).strip()] = str(row[1])
+        return data
+
+    def write_meta(self, values: dict[str, str]) -> None:
+        current = self.read_meta()
+        current.update({key: str(value) for key, value in values.items()})
+        self._ensure_hidden_tab("Meta")
+        rows = [[key, current[key]] for key in sorted(current)]
+        self._service.spreadsheets().values().update(
+            spreadsheetId=self._spreadsheet_id,
+            range="'Meta'!A1",
+            valueInputOption="RAW",
+            body={"values": rows},
+        ).execute()
+
+    def _ensure_hidden_tab(self, title: str) -> None:
+        meta = self._service.spreadsheets().get(spreadsheetId=self._spreadsheet_id).execute()
+        for sheet in meta.get("sheets", []):
+            props = sheet.get("properties", {})
+            if props.get("title") == title:
+                if not props.get("hidden"):
+                    self._hide_sheet(props.get("sheetId"))
+                return
+        created = (
+            self._service.spreadsheets()
+            .batchUpdate(
+                spreadsheetId=self._spreadsheet_id,
+                body={"requests": [{"addSheet": {"properties": {"title": title, "hidden": True}}}]},
+            )
+            .execute()
+        )
+        replies = created.get("replies") or []
+        if replies and not replies[0].get("addSheet", {}).get("properties", {}).get("hidden"):
+            self._hide_sheet(replies[0]["addSheet"]["properties"]["sheetId"])
+
+    def _hide_sheet(self, sheet_id: int | None) -> None:
+        if sheet_id is None:
+            return
+        self._service.spreadsheets().batchUpdate(
+            spreadsheetId=self._spreadsheet_id,
+            body={
+                "requests": [
+                    {
+                        "updateSheetProperties": {
+                            "properties": {"sheetId": sheet_id, "hidden": True},
+                            "fields": "hidden",
+                        }
+                    }
+                ]
+            },
+        ).execute()
 
 
 def google_auth_failure(exc: BaseException) -> JobTrackerError:

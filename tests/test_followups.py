@@ -50,6 +50,57 @@ def test_select_skips_a_recent_draft():
     assert selected == [due]
 
 
+def test_junk_stale_and_no_followup_notes_are_not_selected():
+    from job_tracker.followups import choose_reply_target
+
+    quiet = app(last_update=date(2026, 11, 1))
+    assert select_followups([quiet], TODAY, {}, 10, 7) == [quiet]
+    stale = app(key="stale", last_update=date(2026, 9, 1))
+    junk = [
+        app(key="t", company="Northwind Test Co"),
+        app(key="j", company="Join the team at Northwind"),
+        app(key="n", company="Northwind Talent Network"),
+        app(key="c", company="Northwind Community"),
+        app(key="news", company="Monday Newsletter"),
+        app(key="blank", company="  "),
+        app(key="note", notes="Please no followup on this one"),
+        stale,
+    ]
+    assert select_followups(junk, TODAY, {}, 10, 7, max_age_days=60) == []
+
+    messages = [
+        {
+            "internalDate": "200",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Alex Example <alex@example.com>"},
+                    {"name": "Message-ID", "value": "<latest@northwind.example>"},
+                ]
+            },
+        },
+        {
+            "internalDate": "100",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Jobs <no-reply@greenhouse.io>"},
+                    {"name": "Reply-To", "value": "Riley Quinn <riley@northwind.example>"},
+                    {"name": "Message-ID", "value": "<older@northwind.example>"},
+                ]
+            },
+        },
+    ]
+    address, rfc = choose_reply_target(messages, "alex@example.com")
+    assert address == "riley@northwind.example"
+    assert rfc == "<latest@northwind.example>"
+    only_relay = [
+        {
+            "internalDate": "100",
+            "payload": {"headers": [{"name": "From", "value": "Board <jobs@indeed.com>"}]},
+        }
+    ]
+    assert choose_reply_target(only_relay, "") == ("", "")
+
+
 def test_limit_keeps_the_most_recent_applied_dates_and_skips_unknown():
     older = app(key="a", date_applied=date(2026, 10, 1), company="Older Co")
     newer = app(key="b", date_applied=date(2026, 11, 20), company="Newer Co")

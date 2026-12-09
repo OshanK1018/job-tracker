@@ -1,17 +1,20 @@
 # Daily unattended run. GitHub cron is UTC and does not follow DST.
 # 13:00 UTC is 8:00 America/New_York during standard time and 9:00 during EDT.
 #
-# The job is skipped when any required secret is missing, so a fork or a
-# repo that has not finished setup does not fail. When secrets are present,
-# an auth failure exits non-zero.
+# The job is skipped when any required secret is missing. An auth failure
+# exits non-zero.
 #
-# The sqlite file holds full message bodies. It is restored with actions/cache
-# and is not uploaded as an artifact: artifacts on a public repository can be
-# downloaded by anyone. Cache entries can be evicted. A miss makes the next
-# sync look back INITIAL_SYNC_DAYS (14) and may call Claude again, up to
-# ANTHROPIC_MAX_USD_PER_RUN. The sheet is the visible record; the cache is
-# only so classifications and the last-sync date survive to the next run.
-# This workflow never prints the database, mail, or secret values.
+# The database cache is NOT private. pull_request workflows from forks can
+# restore default-branch Actions caches. This file therefore:
+# - stores no message bodies (STORE_BODIES=false)
+# - encrypts the sqlite file with openssl AES-256-CBC and DB_ENCRYPTION_KEY
+# - does not cache at all when that secret is missing
+# - uses the key prefix job-tracker-private-db-, which ci.yml never restores
+# - keeps a single rolling cache entry and deletes older ones
+# - never uploads the database as an artifact
+# A cache miss makes the next sync look back 14 days. Spend for that run is
+# still capped, and the Meta sheet keeps the lifetime total.
+# Logs are counts only. This workflow never prints the database, mail, or secrets.
 
 name: daily-sync
 
@@ -22,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   sync:
@@ -31,7 +35,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-          enable-cache: true
+          enable-cache: false
       - name: Install
         run: uv sync --frozen
       - name: Check required secrets
@@ -57,14 +61,40 @@ jobs:
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Restore classification cache
+      - name: Decide whether the database can be cached
+        id: crypt
         if: steps.gate.outputs.ready == 'true'
-        uses: actions/cache@v4
+        env:
+          DB_ENCRYPTION_KEY: ${{ secrets.DB_ENCRYPTION_KEY }}
+        run: |
+          if [ -z "$DB_ENCRYPTION_KEY" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "DB_ENCRYPTION_KEY is not set. The database will not be cached."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore encrypted database
+        id: dbcache
+        if: steps.crypt.outputs.enabled == 'true'
+        uses: actions/cache/restore@v4
         with:
-          path: data/job_tracker.sqlite
-          key: job-tracker-sqlite-${{ github.run_id }}
+          path: data/job_tracker.sqlite.enc
+          key: job-tracker-private-db-${{ github.run_id }}
           restore-keys: |
-            job-tracker-sqlite-
+            job-tracker-private-db-
+      - name: Decrypt database
+        if: steps.crypt.outputs.enabled == 'true'
+        env:
+          DB_ENCRYPTION_KEY: ${{ secrets.DB_ENCRYPTION_KEY }}
+        run: |
+          mkdir -p data
+          if [ -f data/job_tracker.sqlite.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -salt \
+              -in data/job_tracker.sqlite.enc \
+              -out data/job_tracker.sqlite \
+              -pass env:DB_ENCRYPTION_KEY
+            rm -f data/job_tracker.sqlite.enc
+          fi
       - name: Write Google credentials
         if: steps.gate.outputs.ready == 'true'
         env:
@@ -85,4 +115,39 @@ jobs:
           GOOGLE_CREDENTIALS_PATH: credentials.json
           GOOGLE_TOKEN_PATH: token.json
           ANTHROPIC_MAX_USD_PER_RUN: "0.25"
+          STORE_BODIES: "false"
         run: uv run job-tracker daily
+      - name: Encrypt database
+        if: steps.crypt.outputs.enabled == 'true' && success()
+        env:
+          DB_ENCRYPTION_KEY: ${{ secrets.DB_ENCRYPTION_KEY }}
+        run: |
+          if [ ! -f data/job_tracker.sqlite ]; then
+            exit 0
+          fi
+          openssl enc -aes-256-cbc -pbkdf2 -salt \
+            -in data/job_tracker.sqlite \
+            -out data/job_tracker.sqlite.enc \
+            -pass env:DB_ENCRYPTION_KEY
+          rm -f data/job_tracker.sqlite
+      - name: Save encrypted database
+        if: steps.crypt.outputs.enabled == 'true' && success()
+        uses: actions/cache/save@v4
+        with:
+          path: data/job_tracker.sqlite.enc
+          key: job-tracker-private-db-${{ github.run_id }}
+      - name: Delete older database caches
+        if: steps.crypt.outputs.enabled == 'true' && success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current="job-tracker-private-db-${{ github.run_id }}"
+          gh cache list --limit 100 --json key --jq '.[].key' | while read -r key; do
+            case "$key" in
+              job-tracker-private-db-*)
+                if [ "$key" != "$current" ]; then
+                  gh cache delete "$key" || true
+                fi
+                ;;
+            esac
+          done
