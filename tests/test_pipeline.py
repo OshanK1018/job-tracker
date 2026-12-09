@@ -167,6 +167,53 @@ def test_resolve_since_uses_the_initial_window_once(tmp_path):
     store.close()
 
 
+def test_dry_run_uses_cached_headers_when_gmail_is_absent(tmp_path):
+    from helpers import message as make_message
+
+    tracked = Application(
+        company="Cedar Labs",
+        role="Web Developer",
+        status=Status.APPLIED,
+        date_applied=date(2026, 11, 1),
+        last_update=date(2026, 11, 20),
+        gmail_link="https://mail.google.com/mail/u/0/#all/t-sent",
+        thread_id="t-sent",
+        thread_ids=["t-sent"],
+        key="cedar labs||web developer",
+    )
+    store = Store(tmp_path / "headers.sqlite")
+    store.save_message(
+        make_message(
+            id="sent1",
+            thread_id="t-sent",
+            from_addr="Alex Example <alex@example.com>",
+            to_addr="Hiring <jobs@cedar.example>",
+            date=dt("2026-11-20"),
+            label_ids=["SENT"],
+        )
+    )
+    preview = run_followups(
+        Settings(owner_email="alex@example.com", sheet_id="sheet", followup_quiet_days=10),
+        dry_run=True,
+        today=TODAY,
+        gmail=None,
+        sheets=FakeSheets([list(SHEET_HEADERS), application_to_row(tracked, TODAY)]),
+        llm=StubLLM(),
+        store=store,
+    )
+    assert len(preview) == 1
+    assert preview[0].skipped == ""
+    assert preview[0].dry_run is True
+    store.close()
+
+
+def test_secure_delete_is_on_before_bodies_are_scrubbed(tmp_path):
+    store = Store(tmp_path / "scrub.sqlite", store_bodies=False)
+    row = store._conn.execute("PRAGMA secure_delete").fetchone()
+    assert row[0] == 1
+    store.close()
+
+
 def test_followups_are_idempotent_and_dry_run_creates_nothing(tmp_path):
     tracked = Application(
         company="Northwind Labs",

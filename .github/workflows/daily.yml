@@ -88,13 +88,15 @@ jobs:
           DB_ENCRYPTION_KEY: ${{ secrets.DB_ENCRYPTION_KEY }}
         run: |
           mkdir -p data
-          if [ -f data/job_tracker.sqlite.enc ]; then
-            openssl enc -d -aes-256-cbc -pbkdf2 -salt \
-              -in data/job_tracker.sqlite.enc \
-              -out data/job_tracker.sqlite \
-              -pass env:DB_ENCRYPTION_KEY
-            rm -f data/job_tracker.sqlite.enc
+          if [ ! -f data/job_tracker.sqlite.enc ]; then
+            echo "No cached database yet."
+            exit 0
           fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -salt \
+            -in data/job_tracker.sqlite.enc \
+            -out data/job_tracker.sqlite \
+            -pass env:DB_ENCRYPTION_KEY
+          rm -f data/job_tracker.sqlite.enc
       - name: Write Google credentials
         if: steps.gate.outputs.ready == 'true'
         env:
@@ -125,7 +127,7 @@ jobs:
           if [ ! -f data/job_tracker.sqlite ]; then
             exit 0
           fi
-          openssl enc -aes-256-cbc -pbkdf2 -salt \
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt \
             -in data/job_tracker.sqlite \
             -out data/job_tracker.sqlite.enc \
             -pass env:DB_ENCRYPTION_KEY

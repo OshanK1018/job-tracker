@@ -416,6 +416,8 @@ def run_followups(
                 contact,
                 gmail,
                 settings.owner_email,
+                store,
+                settings.relay_domains,
             )
             if not contact:
                 results.append(_followup_row(app, today, dry_run=dry_run, skipped="no_address"))
@@ -449,22 +451,45 @@ def run_followups(
             store.close()
 
 
-def _recipient_for_draft(app, contact: str, gmail, owner_email: str) -> tuple[str, str]:
-    from job_tracker.followups import _usable_address, choose_reply_target
+def _recipient_for_draft(
+    app,
+    contact: str,
+    gmail,
+    owner_email: str,
+    store: Store | None = None,
+    relay_domains: str = "",
+) -> tuple[str, str]:
+    from job_tracker.followups import (
+        _usable_address,
+        cached_messages_as_metadata,
+        choose_reply_target,
+    )
     from job_tracker.mail import split_address
     from job_tracker.quality import is_relay_domain
 
+    def relay(domain: str) -> bool:
+        return is_relay_domain(domain, relay_domains)
+
     rfc_id = ""
+    found = ""
     if app.thread_id and gmail is not None and hasattr(gmail, "thread_reply_target"):
-        found, rfc_id = gmail.thread_reply_target(app.thread_id, owner_email)
-        if not contact:
-            contact = found
+        found, rfc_id = gmail.thread_reply_target(app.thread_id, owner_email, relay_domains)
     elif app.thread_id and gmail is not None and hasattr(gmail, "thread_metadata"):
-        found, rfc_id = choose_reply_target(gmail.thread_metadata(app.thread_id), owner_email)
-        if not contact:
-            contact = found
-    usable = _usable_address(contact, owner_email, split_address, is_relay_domain)
-    return usable, rfc_id
+        found, rfc_id = choose_reply_target(
+            gmail.thread_metadata(app.thread_id),
+            owner_email,
+            relay_domains,
+        )
+    elif app.thread_id and store is not None:
+        cached = store.messages_for_thread(app.thread_id)
+        found, rfc_id = choose_reply_target(
+            cached_messages_as_metadata(cached),
+            owner_email,
+            relay_domains,
+        )
+    if not contact:
+        contact = found
+    return _usable_address(contact, owner_email, split_address, relay), rfc_id
 
 
 def _followup_row(

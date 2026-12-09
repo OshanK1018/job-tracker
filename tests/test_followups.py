@@ -60,13 +60,16 @@ def test_junk_stale_and_no_followup_notes_are_not_selected():
         app(key="t", company="Northwind Test Co"),
         app(key="j", company="Join the team at Northwind"),
         app(key="n", company="Northwind Talent Network"),
-        app(key="c", company="Northwind Community"),
+        app(key="tc", company="Northwind Talent Community"),
+        app(key="gd", company="Glassdoor Community"),
         app(key="news", company="Monday Newsletter"),
         app(key="blank", company="  "),
         app(key="note", notes="Please no followup on this one"),
         stale,
     ]
     assert select_followups(junk, TODAY, {}, 10, 7, max_age_days=60) == []
+    center = app(key="center", company="Harbor Community Center", last_update=date(2026, 11, 1))
+    assert select_followups([center], TODAY, {}, 10, 7) == [center]
 
     messages = [
         {
@@ -99,6 +102,25 @@ def test_junk_stale_and_no_followup_notes_are_not_selected():
         }
     ]
     assert choose_reply_target(only_relay, "") == ("", "")
+    sent = [
+        {
+            "internalDate": "300",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Alex Example <alex@example.com>"},
+                    {"name": "To", "value": "Notify <notifications@clearcompany.com>"},
+                    {"name": "Cc", "value": "Hiring <jobs@cedar.example>"},
+                    {"name": "Message-ID", "value": "<sent@cedar.example>"},
+                ]
+            },
+        }
+    ]
+    assert choose_reply_target(sent, "alex@example.com") == ("jobs@cedar.example", "<sent@cedar.example>")
+    from job_tracker.quality import is_relay_domain
+
+    assert is_relay_domain("reply.testedrecruits.com")
+    assert is_relay_domain("mail.clearcompany.com")
+    assert is_relay_domain("jobs.customrelay.example", "customrelay.example")
 
 
 def test_limit_keeps_the_most_recent_applied_dates_and_skips_unknown():

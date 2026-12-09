@@ -54,7 +54,11 @@ def junk_followup_company(company: str) -> bool:
         return True
     if "test co" in text or text.startswith("join "):
         return True
-    return any(phrase in text for phrase in ("talent network", "community", "newsletter"))
+    # "Community Center" is a real employer. Only the marketing phrases match.
+    return any(
+        phrase in text
+        for phrase in ("talent network", "talent community", "glassdoor community", "newsletter")
+    )
 
 
 def select_followups(
@@ -91,22 +95,59 @@ def sign_body(body: str, user_name: str) -> str:
     return body.rstrip() + "\n\n" + name
 
 
-def choose_reply_target(messages: list[dict], owner_email: str = "") -> tuple[str, str]:
+def choose_reply_target(
+    messages: list[dict],
+    owner_email: str = "",
+    relay_domains: str = "",
+) -> tuple[str, str]:
     """Most recent usable address, and the latest message's RFC Message-ID.
 
-    Reply-To wins over From. Noreply and ATS or board relays are skipped.
+    Reply-To wins over From. When the latest message is one the owner sent,
+    its To (then Cc) is the employer. Noreply, notification, and relay hosts
+    are skipped.
     """
     from job_tracker.mail import split_address
     from job_tracker.quality import is_relay_domain
 
+    def relay(domain: str) -> bool:
+        return is_relay_domain(domain, relay_domains)
+
     ordered = sorted(messages, key=lambda item: int(item.get("internalDate") or 0), reverse=True)
     rfc_id = _header(ordered[0], "Message-ID") if ordered else ""
+    if ordered and _from_is_owner(ordered[0], owner_email, split_address):
+        for name in ("To", "Cc"):
+            addr = _first_usable(_header(ordered[0], name), owner_email, split_address, relay)
+            if addr:
+                return addr, rfc_id
     for message in ordered:
         for name in ("Reply-To", "From"):
-            addr = _usable_address(_header(message, name), owner_email, split_address, is_relay_domain)
+            addr = _first_usable(_header(message, name), owner_email, split_address, relay)
             if addr:
                 return addr, rfc_id
     return "", rfc_id
+
+
+def cached_messages_as_metadata(emails: list) -> list[dict]:
+    """Headers saved in sqlite, shaped like a Gmail metadata thread."""
+    from datetime import UTC
+
+    rows = []
+    for email in emails:
+        moment = email.date
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        rows.append(
+            {
+                "internalDate": str(int(moment.timestamp() * 1000)),
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": email.from_addr},
+                        {"name": "To", "value": email.to_addr},
+                    ]
+                },
+            }
+        )
+    return rows
 
 
 def _header(message: dict, name: str) -> str:
@@ -117,6 +158,23 @@ def _header(message: dict, name: str) -> str:
     return ""
 
 
+def _from_is_owner(message: dict, owner_email: str, split_address) -> bool:
+    if not owner_email:
+        return False
+    _name, addr = split_address(_header(message, "From"))
+    return addr.lower() == owner_email.lower()
+
+
+def _first_usable(value: str, owner_email: str, split_address, is_relay_domain) -> str:
+    from email.utils import getaddresses
+
+    for _name, addr in getaddresses([value or ""]):
+        usable = _usable_address(addr, owner_email, split_address, is_relay_domain)
+        if usable:
+            return usable
+    return ""
+
+
 def _usable_address(value: str, owner_email: str, split_address, is_relay_domain) -> str:
     _name, addr = split_address(value)
     addr = addr.lower()
@@ -124,7 +182,9 @@ def _usable_address(value: str, owner_email: str, split_address, is_relay_domain
         return ""
     if owner_email and addr == owner_email.lower():
         return ""
-    local = addr.split("@", 1)[0]
+    local = addr.split("@", 1)[0].split("+", 1)[0]
+    if local in {"notification", "notifications"}:
+        return ""
     if re.search(r"no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply", local):
         return ""
     domain = addr.split("@", 1)[1]
