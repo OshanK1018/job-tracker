@@ -69,3 +69,4 @@ class Application(BaseModel):
     contact_email: str = ""
     key: str = ""
     earliest_message_day: date | None = None
+    manual: str = ""

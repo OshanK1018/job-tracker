@@ -52,6 +52,16 @@ class Store:
                 payload TEXT NOT NULL,
                 fetched_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS spend (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day TEXT NOT NULL,
+                command TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                estimated_usd REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -165,6 +175,44 @@ class Store:
             (version,),
         ).fetchall()
         return {row["message_id"]: Classification.model_validate_json(row["payload"]) for row in rows}
+
+    def record_spend(
+        self,
+        *,
+        day: str,
+        command: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_usd: float,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO spend (day, command, model, input_tokens, output_tokens, estimated_usd, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (day, command, model, input_tokens, output_tokens, estimated_usd, datetime.now(UTC).isoformat()),
+        )
+        self._conn.commit()
+
+    def total_spend_usd(self) -> float:
+        row = self._conn.execute("SELECT COALESCE(SUM(estimated_usd), 0) AS total FROM spend").fetchone()
+        return float(row["total"])
+
+    def spend_summary(self) -> list[dict[str, object]]:
+        rows = self._conn.execute(
+            """
+            SELECT day, command,
+                   COUNT(*) AS calls,
+                   SUM(input_tokens) AS input_tokens,
+                   SUM(output_tokens) AS output_tokens,
+                   SUM(estimated_usd) AS estimated_usd
+            FROM spend
+            GROUP BY day, command
+            ORDER BY day, command
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_meta(self, key: str) -> str | None:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()

@@ -19,6 +19,8 @@ class FollowupResult(BaseModel):
     draft_id: str = ""
     dry_run: bool = False
     app_key: str = ""
+    date_applied: str = ""
+    skipped: str = ""
 
 
 def is_followup_due(app: Application, today: date, quiet_days: int = 10) -> bool:
@@ -40,18 +42,39 @@ def select_followups(
     drafted_on: dict[str, date],
     quiet_days: int = 10,
     redraft_days: int = 7,
+    *,
+    limit: int = 10,
 ) -> list[Application]:
     selected = []
     for app in applications:
         if not is_followup_due(app, today, quiet_days):
             continue
+        if unknown_employer(app.company):
+            continue
         if draft_is_fresh(drafted_on.get(app.key), today, redraft_days):
             continue
         selected.append(app)
-    return selected
+    selected.sort(key=lambda app: (app.date_applied or date.min, app.company), reverse=True)
+    if limit < 0:
+        return selected
+    return selected[:limit]
 
 
-def render_followup(app: Application) -> DraftText:
+def sign_body(body: str, user_name: str) -> str:
+    name = (user_name or "").strip()
+    if not name:
+        return body
+    if body.rstrip().endswith(name):
+        return body
+    return body.rstrip() + "\n\n" + name
+
+
+def unknown_employer(company: str) -> bool:
+    text = company.strip().lower()
+    return text == "unknown" or text.startswith("unknown (")
+
+
+def render_followup(app: Application, user_name: str = "") -> DraftText:
     applied = app.date_applied.isoformat() if app.date_applied else "recently"
     if app.role:
         subject = f"Following up on my {app.role} application"
@@ -66,10 +89,10 @@ def render_followup(app: Application) -> DraftText:
         "or if there is an update on the process.\n\n"
         "Thank you for your time."
     )
-    return DraftText(subject=subject, body=body)
+    return DraftText(subject=subject, body=sign_body(body, user_name))
 
 
-def build_followup_prompt(app: Application, today: date) -> str:
+def build_followup_prompt(app: Application, today: date, user_name: str = "") -> str:
     days = ""
     if app.last_update is not None:
         days = str((today - app.last_update).days)
@@ -87,4 +110,5 @@ def build_followup_prompt(app: Application, today: date) -> str:
         "- Do not say the email has already been sent.\n"
         "- No markdown.\n"
         "- Put the subject and the body in the tool fields.\n"
+        + (f"- End the body with this signature and nothing after it: {user_name}\n" if user_name else "")
     )

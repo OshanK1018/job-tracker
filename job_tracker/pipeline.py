@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
+from job_tracker.budget import SpendLedger
 from job_tracker.classifier import LLMClient, classify_email
 from job_tracker.clock import local_today
 from job_tracker.config import Settings
@@ -15,6 +16,7 @@ from job_tracker.followups import (
     build_followup_prompt,
     render_followup,
     select_followups,
+    sign_body,
 )
 from job_tracker.google_io import (
     GmailClient,
@@ -47,6 +49,8 @@ class SyncStats:
     output_tokens: int = 0
     applications: int = 0
     followups_due: int = 0
+    classified_budget: int = 0
+    budget_stopped: bool = False
     drops: dict[str, int] = field(default_factory=dict)
     status_counts: dict[str, int] = field(default_factory=dict)
 
@@ -67,6 +71,9 @@ def _copy_usage(stats: SyncStats, llm: LLMClient) -> None:
     stats.claude_calls = int(getattr(usage, "calls", 0) or 0)
     stats.input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
     stats.output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+    budget = getattr(llm, "budget", None)
+    if budget is not None and getattr(budget, "stopped", False):
+        stats.budget_stopped = True
 
 
 def resolve_since(store: Store, today: date, initial_days: int, overlap_days: int) -> date:
@@ -159,12 +166,17 @@ def _count_method(stats: SyncStats, method: str) -> None:
         stats.classified_rules += 1
     elif method == "fallback":
         stats.classified_fallback += 1
+    elif method == "budget":
+        stats.classified_budget += 1
+        stats.budget_stopped = True
     else:
         stats.classified_llm += 1
 
 
 def note_fallback_streak(method: str, *, limit: int, streak: list[int]) -> None:
     """Raise after ``limit`` model fallbacks in a row. A real label resets the streak."""
+    if method == "budget":
+        return
     if method == "fallback":
         streak[0] += 1
         if limit > 0 and streak[0] >= limit:
@@ -269,7 +281,16 @@ def run_backfill(
     llm: LLMClient | None = None,
     store: Store | None = None,
 ) -> SyncStats:
-    return _run(settings, since, today=today, gmail=gmail, sheets=sheets, llm=llm, store=store)
+    return _run(
+        settings,
+        since,
+        today=today,
+        gmail=gmail,
+        sheets=sheets,
+        llm=llm,
+        store=store,
+        command="backfill",
+    )
 
 
 def run_sync(
@@ -300,6 +321,7 @@ def run_sync(
             llm=llm,
             store=store,
             close_store=False,
+            command="sync",
         )
     finally:
         if own_store:
@@ -315,16 +337,21 @@ def run_followups(
     sheets: SheetsClient | None = None,
     llm: LLMClient | None = None,
     store: Store | None = None,
+    limit: int = 10,
+    with_text: bool = False,
 ) -> list[FollowupResult]:
     today = today or local_today(settings)
     own_store = store is None
     store = store or Store(settings.database_path)
     try:
+        call_model = (not dry_run) or with_text
         if sheets is None or (gmail is None and not dry_run):
-            settings.require_for_followups(dry_run=dry_run)
+            settings.require_for_followups(dry_run=dry_run and not with_text)
         sheets = sheets or build_sheets_client(settings)
-        if llm is None and settings.anthropic_api_key:
-            llm = build_llm(settings)
+        if call_model and llm is None and settings.anthropic_api_key:
+            llm = build_llm(settings, SpendLedger(store, settings, command="followups", today=today))
+        elif not call_model:
+            llm = None
         rows = sheets.read_rows()
         due = select_followups(
             applications_from_sheet(rows),
@@ -332,28 +359,35 @@ def run_followups(
             store.followup_dates(),
             settings.followup_quiet_days,
             settings.followup_redraft_days,
+            limit=limit,
         )
         results: list[FollowupResult] = []
         for app in due:
-            text = _draft_text(app, today, llm)
-            contact = store.get_contact(app.key)
+            contact = store.get_contact(app.key) or app.contact_email
+            thread_id = app.thread_id
+            if not thread_id and not contact:
+                results.append(_followup_row(app, today, dry_run=dry_run, skipped="no_address"))
+                continue
+            text = _draft_text(app, today, llm, settings.user_name)
             draft_id = ""
             if not dry_run:
                 if gmail is None:
                     gmail = build_gmail_client(settings)
-                draft_id = gmail.create_draft(to=contact, subject=text.subject, body=text.body)
+                draft_id = gmail.create_draft(
+                    to=contact,
+                    subject=text.subject,
+                    body=text.body,
+                    thread_id=thread_id,
+                )
                 store.save_followup(app.key, today, draft_id)
-            days = (today - app.last_update).days if app.last_update else 0
             results.append(
-                FollowupResult(
-                    company=app.company,
-                    role=app.role,
-                    days=days,
+                _followup_row(
+                    app,
+                    today,
+                    dry_run=dry_run,
                     subject=text.subject,
                     body=text.body,
                     draft_id=draft_id,
-                    dry_run=dry_run,
-                    app_key=app.key,
                 )
             )
         return results
@@ -362,11 +396,45 @@ def run_followups(
             store.close()
 
 
-def _draft_text(app, today: date, llm: LLMClient | None) -> DraftText:
+def _followup_row(
+    app,
+    today: date,
+    *,
+    dry_run: bool,
+    subject: str = "",
+    body: str = "",
+    draft_id: str = "",
+    skipped: str = "",
+) -> FollowupResult:
+    days = (today - app.last_update).days if app.last_update else 0
+    applied = app.date_applied.isoformat() if app.date_applied else ""
+    return FollowupResult(
+        company=app.company,
+        role=app.role,
+        days=days,
+        subject=subject,
+        body=body,
+        draft_id=draft_id,
+        dry_run=dry_run,
+        app_key=app.key,
+        date_applied=applied,
+        skipped=skipped,
+    )
+
+
+def followup_tab_rows(results: list[FollowupResult]) -> list[list[str]]:
+    rows = [["Company", "Role", "Date applied", "Days quiet", "Draft created"]]
+    for item in results:
+        created = "n" if item.skipped or item.dry_run or not item.draft_id else "y"
+        rows.append([item.company, item.role, item.date_applied, str(item.days), created])
+    return rows
+
+
+def _draft_text(app, today: date, llm: LLMClient | None, user_name: str) -> DraftText:
     if llm is None:
-        return render_followup(app)
-    subject, body = llm.write_followup(build_followup_prompt(app, today))
-    return DraftText(subject=subject, body=body)
+        return render_followup(app, user_name)
+    subject, body = llm.write_followup(build_followup_prompt(app, today, user_name))
+    return DraftText(subject=subject, body=sign_body(body, user_name))
 
 
 def _run(
@@ -379,6 +447,7 @@ def _run(
     llm: LLMClient | None,
     store: Store | None,
     close_store: bool = True,
+    command: str = "sync",
 ) -> SyncStats:
     today = today or local_today(settings)
     own_store = store is None
@@ -388,7 +457,7 @@ def _run(
             settings.require_for_sync()
         gmail = gmail or build_gmail_client(settings)
         sheets = sheets or build_sheets_client(settings)
-        llm = llm or build_llm(settings)
+        llm = llm or build_llm(settings, SpendLedger(store, settings, command=command, today=today))
         sheets.ensure_tab()
         remember_since(store, since)
         denylist = parse_deny_domains(settings.deny_domains)
@@ -503,6 +572,7 @@ def run_rebuild(
     sheets: SheetsClient | None = None,
     store: Store | None = None,
     dry_run: bool = False,
+    replace: bool = False,
 ) -> SyncStats:
     """Rewrite the sheet from sqlite. Does not call Claude."""
     today = today or local_today(settings)
@@ -535,8 +605,19 @@ def run_rebuild(
         existing = sheets.read_rows()
         copy_notes_onto(apps, existing)
         body = [application_to_row(app, today, settings.followup_quiet_days) for app in apps]
-        manual = _unmatched_rows(existing, apps, today, settings.followup_quiet_days)
-        sheets.write_rows([list(SHEET_HEADERS), *body, *manual])
+        manual = _unmatched_rows(
+            existing,
+            apps,
+            today,
+            settings.followup_quiet_days,
+            replace=replace,
+        )
+        header = list(SHEET_HEADERS)
+        if replace:
+            header.append("Manual")
+            body = [_with_manual_cell(row) for row in body]
+            manual = [_with_manual_cell(row) for row in manual]
+        sheets.write_rows([header, *body, *manual])
         return stats
     finally:
         if own_store:
@@ -567,7 +648,14 @@ def _rebuild_stats(apps, today: date, quiet_days: int, drops: dict[str, int]) ->
     return stats
 
 
-def _unmatched_rows(existing, apps, today: date, quiet_days: int) -> list[list[str]]:
+def _unmatched_rows(
+    existing,
+    apps,
+    today: date,
+    quiet_days: int,
+    *,
+    replace: bool = False,
+) -> list[list[str]]:
     from job_tracker.normalize import normalize_company, roles_similar
     from job_tracker.sheets import row_to_application
 
@@ -578,8 +666,23 @@ def _unmatched_rows(existing, apps, today: date, quiet_days: int) -> list[list[s
             continue
         if _matches_application(parsed, apps, normalize_company, roles_similar):
             continue
+        if replace and not _keep_manual_row(parsed):
+            continue
         rows.append(application_to_row(parsed, today, quiet_days))
     return rows
+
+
+def _with_manual_cell(row: list[str]) -> list[str]:
+    if len(row) >= len(SHEET_HEADERS) + 1:
+        return row
+    return [*row, ""]
+
+
+def _keep_manual_row(parsed) -> bool:
+    if (parsed.notes or "").strip():
+        return True
+    marker = (parsed.manual or "").strip().lower()
+    return marker in {"1", "true", "yes", "y", "manual", "x"}
 
 
 def _matches_application(old, apps, normalize_company, roles_similar) -> bool:
@@ -609,6 +712,47 @@ def estimate_ambiguous_spend(count: int) -> tuple[int, int, float]:
     return input_tokens, output_tokens, usd
 
 
+def run_daily(
+    settings: Settings,
+    *,
+    limit: int = 10,
+    today: date | None = None,
+    gmail: GmailClient | None = None,
+    sheets: SheetsClient | None = None,
+    llm: LLMClient | None = None,
+    store: Store | None = None,
+) -> tuple[SyncStats, list[FollowupResult]]:
+    """Incremental sync, then a limited follow-up pass, then today's quiet list."""
+    today = today or local_today(settings)
+    own_store = store is None
+    store = store or Store(settings.database_path)
+    try:
+        stats = run_sync(
+            settings,
+            today=today,
+            gmail=gmail,
+            sheets=sheets,
+            llm=llm,
+            store=store,
+        )
+        results = run_followups(
+            settings,
+            dry_run=False,
+            today=today,
+            gmail=gmail,
+            sheets=sheets,
+            llm=llm,
+            store=store,
+            limit=limit,
+        )
+        writer = sheets or build_sheets_client(settings)
+        writer.write_tab("Follow-ups", followup_tab_rows(results))
+        return stats, results
+    finally:
+        if own_store:
+            store.close()
+
+
 def run_classify_ambiguous(settings: Settings, *, yes: bool, store: Store | None = None) -> SyncStats:
     own_store = store is None
     store = store or Store(settings.database_path)
@@ -620,7 +764,10 @@ def run_classify_ambiguous(settings: Settings, *, yes: bool, store: Store | None
             return stats
         if not settings.anthropic_api_key:
             raise JobTrackerError("Missing environment variable: ANTHROPIC_API_KEY")
-        llm = build_llm(settings)
+        llm = build_llm(
+            settings,
+            SpendLedger(store, settings, command="classify-ambiguous", today=local_today(settings)),
+        )
         for email, _label in pending:
             classify_email(email, store=store, llm=llm, owner_email=settings.owner_email, ignore_cache=True)
         _copy_usage(stats, llm)

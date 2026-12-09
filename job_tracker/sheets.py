@@ -43,6 +43,8 @@ def application_to_row(app: Application, today: date, quiet_days: int = 10) -> l
         app.gmail_link,
         app.notes,
     ]
+    if app.manual:
+        values.append(app.manual)
     return [sanitize_cell(value) for value in values]
 
 
@@ -100,6 +102,7 @@ def row_to_application(row: list[str]) -> Application | None:
         status=status,
         gmail_link=link,
         notes=cells[9],
+        manual=cells[10].strip() if len(cells) > 10 else "",
         thread_id=thread_id,
         thread_ids=[thread_id] if thread_id else [],
         key=application_key(company, role, thread_id),

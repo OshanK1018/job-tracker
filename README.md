@@ -49,6 +49,7 @@ pip install -e ".[dev]"
    - Add the app name and your email as the support contact.
    - Add yourself as a **test user**. While the app is in testing, only test users can sign in.
    - You do not need to submit the app for verification to use it yourself.
+   - **Testing mode refresh tokens expire after 7 days.** A daily run then fails Google auth until you sign in again locally and replace the `GOOGLE_TOKEN_JSON` secret. To avoid that expiry, publish the OAuth app to **Production** (Google's unverified-app warning is acceptable for a personal app you alone use). Publishing does not by itself send the app for the full verification review unless you request sensitive-scope verification.
 4. APIs & Services → Credentials → Create credentials → **OAuth client ID**.
    - Application type: **Desktop app**.
    - Download the JSON file.
@@ -80,13 +81,17 @@ Fill in:
 | `SHEET_ID` | yes | Spreadsheet id |
 | `SHEET_TAB` | no | Defaults to `Applications` |
 | `OWNER_EMAIL` | no | Extra way to recognize your sent mail. The `SENT` label is enough for a normal mailbox |
-| `USER_NAME` | no | Your name, so it is never stored as a company. Not hardcoded |
+| `USER_NAME` | no | Your name. Follow-up drafts are signed with it. It is never stored as a company. Not hardcoded |
+| `ANTHROPIC_MAX_USD_PER_RUN` | no | Stop Claude for the rest of the run before another call would cross this. Default `0.25` |
+| `ANTHROPIC_MAX_USD_TOTAL` | no | Optional lifetime cap across the spend table. Empty means no lifetime cap |
+| `ANTHROPIC_INPUT_USD_PER_MILLION` | no | Default `2` (Sonnet 5.5) |
+| `ANTHROPIC_OUTPUT_USD_PER_MILLION` | no | Default `10` (Sonnet 5.5) |
 | `DATABASE_PATH` | no | Defaults to `data/job_tracker.sqlite` |
 | `FOLLOWUP_QUIET_DAYS` | no | Defaults to `10` |
 | `FOLLOWUP_REDRAFT_DAYS` | no | Defaults to `7` |
 | `TRACKER_TIMEZONE` | no | IANA name for "today". Wins over `TZ`. Defaults to `America/New_York` |
 
-The first `backfill` or `sync` opens a browser. Approve access. `token.json` is written with mode `600`. If you delete it, the browser flow runs again. If a command says the scopes are insufficient, delete `token.json` and sign in again.
+The first `backfill` or `sync` opens a browser. Approve access. `token.json` is written with mode `600`. If you delete it, the browser flow runs again. If a command says the scopes are insufficient, delete `token.json` and sign in again. If auth fails after about a week and the Cloud app is still in Testing, the refresh token has expired: sign in again and, for GitHub Actions, update `GOOGLE_TOKEN_JSON`.
 
 ## Usage
 
@@ -94,20 +99,28 @@ The first `backfill` or `sync` opens a browser. Approve access. `token.json` is 
 uv run job-tracker backfill --since 2026-10-20
 uv run job-tracker sync
 uv run job-tracker followups --dry-run
-uv run job-tracker followups
+uv run job-tracker followups --dry-run --with-text
+uv run job-tracker followups --limit 10
 uv run job-tracker followups --quiet
 uv run job-tracker rebuild-sheet
 uv run job-tracker rebuild-sheet --dry-run
+uv run job-tracker rebuild-sheet --replace
+uv run job-tracker spend
+uv run job-tracker daily
 uv run job-tracker classify-ambiguous
 ```
 
-`rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role, and it keeps rows you added by hand when they do not match a cached application. A note on a blank-role row is attached to the most recent role at that company. `--dry-run` prints row counts, statuses, follow-ups due, and drop reasons, and it does not write the sheet. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend. It calls Claude only with `--yes`.
+`rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role. Without `--replace` it also keeps sheet rows that do not match a cached application. `--replace` drops those rows unless Notes is filled in or the optional Manual column is `yes`. A note on a blank-role row is attached to the most recent role at that company. `--dry-run` prints row counts, statuses, follow-ups due, and drop reasons, and it does not write the sheet. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend. It calls Claude only with `--yes`, and it stops early if a budget cap would be exceeded. `spend` prints recorded token totals by day and command.
 
 Set `USER_NAME` to your own name so it is never stored as a company. The address comes from `OWNER_EMAIL`, or from the Gmail profile when a live rebuild has no `OWNER_EMAIL`. Neither value is hardcoded. Sent mail is kept as an application when the employer is in the recipient, the subject, or the body (`Application for Installer at Bright Sign`). A personal webmail recipient with no employer in the text is skipped. A reply on a thread that is already tracked only moves the last-update date.
 
 `backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced. "Today" is the calendar date in `TRACKER_TIMEZONE` (or `TZ` if that is unset), default `America/New_York`, not UTC.
 
-`followups --dry-run` prints drafts and does not create them. Without `--dry-run`, drafts are saved in Gmail Drafts. A row is skipped if a draft for that application was saved less than 7 days ago. Open the draft, fill in the recipient if it is blank (no-reply addresses are not used), and send it yourself if you want to. `--quiet`, or a `CI` / `GITHUB_ACTIONS` environment, prints only how many follow-ups were due. Use that anywhere logs are retained.
+`followups --dry-run` lists which applied rows would get a draft and does not call Claude or create drafts. Add `--with-text` to generate the draft text. Without `--dry-run`, drafts are saved in Gmail Drafts, at most `--limit` per run (default 10), most recent applied date first. A row is skipped if a draft for that application was saved less than 7 days ago, if the status is not `applied`, if the company is `Unknown`, or if there is no thread id and no employer address (those are reported as skipped). When a thread id exists the draft is a reply in that thread; otherwise it is addressed to the saved employer address. The body is plain text and signed with `USER_NAME`. Open the draft and send it yourself if you want to. This program never sends. `--quiet`, `daily`, or a `CI` / `GITHUB_ACTIONS` environment prints only counts. Use that anywhere logs are retained.
+
+## Cost
+
+Each Claude call records input tokens, output tokens, and estimated USD in the sqlite `spend` table. Prices default to Sonnet 5.5 (`$2` / million input, `$10` / million output). Before a call, the run estimates about 1,500 input and 200 output tokens. If that estimate would cross `ANTHROPIC_MAX_USD_PER_RUN` (default `$0.25`) or `ANTHROPIC_MAX_USD_TOTAL` when set, Claude is not called. The rest of the run uses local rules or the plain follow-up template, does not cache those budget labels, and logs that it stopped. `spend` shows the totals. The account this was built for has a small balance and no auto-reload, so leave the per-run cap on.
 
 Sheet columns:
 
@@ -158,18 +171,13 @@ Confident local templates, when the body does not contradict them:
 
 Rows with no role are kept separate per Gmail thread so two Greenhouse applications at the same company are not collapsed. A later message on that thread that names the role updates the row. `Northwind Labs, Inc.` and `Northwind Labs` are the same company.
 
-## Scheduled sync
+## Daily run
 
-`.github/workflows/daily.yml` is disabled. The schedule is commented out, and the job is skipped unless the repository variable `ENABLE_DAILY_SYNC` is `true`.
+`daily` runs an incremental `sync`, updates the sheet, creates up to 10 follow-up drafts, and writes a `Follow-ups` tab for that day's quiet applications (company, role, applied date, days quiet, draft created y/n). It prints counts only. Auth failure exits non-zero. It never sends mail.
 
-To turn it on:
+`.github/workflows/daily.yml` runs `job-tracker daily` at 13:00 UTC, every day. That is 8:00 America/New_York in standard time and 9:00 during EDT, because GitHub cron does not follow daylight saving time. The job skips itself, with a zero exit, when any of these Actions secrets is missing: `ANTHROPIC_API_KEY`, `GOOGLE_TOKEN_JSON`, `GOOGLE_CREDENTIALS_JSON`, `SHEET_ID`, `OWNER_EMAIL`, `USER_NAME`.
 
-1. Finish the local browser login so `token.json` exists.
-2. Add GitHub Actions secrets: `ANTHROPIC_API_KEY`, `SHEET_ID`, `GOOGLE_CREDENTIALS_JSON` (the whole credentials file), `GOOGLE_TOKEN_JSON` (the whole token file).
-3. Add a repository variable `ENABLE_DAILY_SYNC` with the value `true`.
-4. Uncomment the `schedule` block in `.github/workflows/daily.yml`.
-
-The workflow runs `sync` and then `followups --quiet`. It still only creates drafts. `--quiet` keeps mail and draft text out of the Actions log.
+The sqlite cache is restored with `actions/cache`, not uploaded as an artifact. Artifacts on a public repository can be downloaded by anyone, and this database contains full message bodies. A cache entry can be evicted. After a miss, the next sync has no `last_sync` date, so it looks back 14 days and may call Claude again, still capped by `ANTHROPIC_MAX_USD_PER_RUN`. The sheet remains the record of applications. The workflow never prints the database, subjects, bodies, or secret values.
 
 ## Tests
 

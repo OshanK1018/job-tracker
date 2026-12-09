@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import time
 from collections.abc import Callable
 from email.message import EmailMessage as MimeEmail
@@ -13,11 +14,21 @@ from job_tracker.parsing import parse_gmail_message
 from job_tracker.sheets import pad_grid, quote_sheet_tab
 
 
-def render_raw_message(*, to: str, subject: str, body: str) -> str:
+def render_raw_message(
+    *,
+    to: str,
+    subject: str,
+    body: str,
+    message_id: str = "",
+) -> str:
     message = MimeEmail(policy=SMTP)
     if to.strip():
         message["To"] = to.strip()
     message["Subject"] = " ".join(subject.split())
+    if message_id and "@" in message_id:
+        reference = message_id if message_id.startswith("<") else f"<{message_id}>"
+        message["In-Reply-To"] = reference
+        message["References"] = reference
     message.set_content(body)
     return base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
 
@@ -322,11 +333,23 @@ class GmailClient:
             return delivered, [(message_id, exc) for message_id in message_ids if message_id not in done]
         return delivered, failed
 
-    def create_draft(self, *, to: str, subject: str, body: str) -> str:
+    def create_draft(
+        self,
+        *,
+        to: str,
+        subject: str,
+        body: str,
+        thread_id: str = "",
+        message_id: str = "",
+    ) -> str:
+        """Create a draft. This is the only Gmail write. It never sends."""
         if not body.strip():
             raise JobTrackerError("Refusing to create an empty draft.")
-        raw = render_raw_message(to=to, subject=subject, body=body)
-        created = self._service.users().drafts().create(userId="me", body={"message": {"raw": raw}}).execute()
+        raw = render_raw_message(to=to, subject=subject, body=body, message_id=message_id)
+        message: dict[str, object] = {"raw": raw}
+        if thread_id:
+            message["threadId"] = thread_id
+        created = self._service.users().drafts().create(userId="me", body={"message": message}).execute()
         return str(created["id"])
 
 
@@ -350,7 +373,7 @@ class SheetsClient:
         result = (
             self._service.spreadsheets()
             .values()
-            .get(spreadsheetId=self._spreadsheet_id, range=f"{quote_sheet_tab(self._tab)}!A:J")
+            .get(spreadsheetId=self._spreadsheet_id, range=f"{quote_sheet_tab(self._tab)}!A:K")
             .execute()
         )
         return [list(row) for row in result.get("values", [])]
@@ -358,13 +381,34 @@ class SheetsClient:
     def write_rows(self, rows: list[list[str]]) -> None:
         existing = self.read_rows()
         height = max(len(existing), len(rows))
-        grid = pad_grid(rows, height, width=10)
+        width = max([10, *(len(row) for row in rows)])
+        grid = pad_grid(rows, height, width=width)
         self._service.spreadsheets().values().update(
             spreadsheetId=self._spreadsheet_id,
             range=f"{quote_sheet_tab(self._tab)}!A1",
             valueInputOption="RAW",
             body={"values": grid},
         ).execute()
+
+    def write_tab(self, title: str, rows: list[list[str]]) -> None:
+        previous = self._tab
+        self._tab = title
+        try:
+            self.ensure_tab()
+            self.write_rows(rows)
+        finally:
+            self._tab = previous
+
+
+def google_auth_failure(exc: BaseException) -> JobTrackerError:
+    """Auth failures must not echo tokens. Testing-mode refresh tokens last 7 days."""
+    return JobTrackerError(
+        "Google authentication failed "
+        f"({type(exc).__name__}). "
+        "If the Cloud OAuth app is in Testing, refresh tokens expire after 7 days. "
+        "Sign in locally again and update GOOGLE_TOKEN_JSON. "
+        "Publishing the app to Production stops that 7-day expiry."
+    )
 
 
 def load_credentials(settings: Settings):
@@ -376,10 +420,20 @@ def load_credentials(settings: Settings):
     if settings.google_token_path.exists():
         creds = Credentials.from_authorized_user_file(str(settings.google_token_path), SCOPES)
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except Exception as exc:
+            raise google_auth_failure(exc) from exc
     if creds and creds.valid and _scopes_ok(creds):
         _write_token(settings, creds)
         return creds
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        raise JobTrackerError(
+            "Google authentication failed. "
+            "If the Cloud OAuth app is in Testing, refresh tokens expire after 7 days. "
+            "Sign in locally again and update GOOGLE_TOKEN_JSON. "
+            "Publishing the app to Production stops that 7-day expiry."
+        )
     if not settings.google_credentials_path.exists():
         raise JobTrackerError(
             "The saved Google token cannot be used, and the OAuth client file "
@@ -416,13 +470,13 @@ def build_sheets_client(settings: Settings) -> SheetsClient:
     return SheetsClient(service, settings.sheet_id, settings.sheet_tab)
 
 
-def build_llm(settings: Settings):
+def build_llm(settings: Settings, budget: object | None = None):
     from anthropic import Anthropic
 
     from job_tracker.classifier import AnthropicClassifier
 
     client = Anthropic(api_key=settings.anthropic_api_key)
-    return AnthropicClassifier(client, settings.anthropic_model)
+    return AnthropicClassifier(client, settings.anthropic_model, budget=budget)
 
 
 def _scopes_ok(creds: object) -> bool:

@@ -77,6 +77,13 @@ def test_gitignore_and_env_example():
         if key in {"FOLLOWUP_QUIET_DAYS", "FOLLOWUP_REDRAFT_DAYS", "FALLBACK_ABORT_AFTER"}:
             assert value.strip().isdigit()
             continue
+        if key in {
+            "ANTHROPIC_INPUT_USD_PER_MILLION",
+            "ANTHROPIC_OUTPUT_USD_PER_MILLION",
+            "ANTHROPIC_MAX_USD_PER_RUN",
+        }:
+            float(value.strip())
+            continue
         assert value.strip() == "", key
 
 

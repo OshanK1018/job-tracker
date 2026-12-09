@@ -50,9 +50,19 @@ def test_select_skips_a_recent_draft():
     assert selected == [due]
 
 
-def test_template_mentions_the_job_and_does_not_claim_it_was_sent():
-    text = render_followup(app())
+def test_limit_keeps_the_most_recent_applied_dates_and_skips_unknown():
+    older = app(key="a", date_applied=date(2026, 10, 1), company="Older Co")
+    newer = app(key="b", date_applied=date(2026, 11, 20), company="Newer Co")
+    middle = app(key="c", date_applied=date(2026, 11, 1), company="Middle Co")
+    unknown = app(key="d", company="Unknown (Indeed)", date_applied=date(2026, 12, 1))
+    selected = select_followups([older, unknown, middle, newer], TODAY, {}, 10, 7, limit=2)
+    assert [item.company for item in selected] == ["Newer Co", "Middle Co"]
+
+
+def test_template_is_signed_and_does_not_claim_it_was_sent():
+    text = render_followup(app(), "Alex Example")
     assert "Northwind Labs" in text.body
+    assert text.body.rstrip().endswith("Alex Example")
     assert "Web Developer" in text.subject
     assert "sent" not in text.body.lower()
     prompt = build_followup_prompt(app(), TODAY)

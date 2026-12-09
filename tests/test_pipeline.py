@@ -22,8 +22,10 @@ class FakeGmail:
         self.queries.append(query)
         return self._messages
 
-    def create_draft(self, *, to, subject, body):
-        self.drafts.append({"to": to, "subject": subject, "body": body})
+    def create_draft(self, *, to, subject, body, thread_id="", message_id=""):
+        self.drafts.append(
+            {"to": to, "subject": subject, "body": body, "thread_id": thread_id, "message_id": message_id}
+        )
         return f"draft-{len(self.drafts)}"
 
 
@@ -196,7 +198,7 @@ def test_followups_are_idempotent_and_dry_run_creates_nothing(tmp_path):
     assert preview[0].dry_run is True
     assert gmail.drafts == []
     assert store.followup_dates() == {}
-    assert llm.followup_calls == 1
+    assert llm.followup_calls == 0
 
     created = run_followups(
         _settings(),
@@ -210,6 +212,7 @@ def test_followups_are_idempotent_and_dry_run_creates_nothing(tmp_path):
     assert len(created) == 1
     assert created[0].draft_id == "draft-1"
     assert gmail.drafts[0]["to"] == "riley.example@kindling.example"
+    assert gmail.drafts[0]["thread_id"] == "t-zip"
     assert "Model draft" in gmail.drafts[0]["body"]
 
     again = run_followups(
