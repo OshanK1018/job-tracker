@@ -1,16 +1,40 @@
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
 from job_tracker.mail import human_contact
 from job_tracker.models import Application, Classification, EmailMessage, Status
-from job_tracker.normalize import application_key, normalize_company
+from job_tracker.normalize import (
+    application_key,
+    display_role,
+    normalize_company,
+    normalize_role,
+    prefer_role_display,
+    roles_similar,
+)
+
+
+def message_day(moment: datetime, zone: ZoneInfo | None) -> date:
+    if zone is None:
+        return moment.date()
+    if moment.tzinfo is None:
+        from datetime import UTC
+
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(zone).date()
 
 
 def merge_applications(
     items: list[tuple[EmailMessage, Classification]],
+    *,
+    zone: ZoneInfo | None = None,
+    since: date | None = None,
 ) -> list[Application]:
-    """One row per company + role. The latest email decides the status.
+    """One row per company and role. The latest email decides the status.
 
-    A missing role does not attach to a different role at that company.
-    Role-less mail merges only with the same Gmail thread, then adopts a role
-    when a later message on that thread includes one.
+    Role-less mail shares one row per company. That row joins the company's
+    only role when there is no second role to conflict with. Similar titles
+    at the same company are one row. A rejection after an interview stays
+    rejected because the later message wins.
     """
     ordered = sorted(items, key=lambda pair: (pair[0].date, pair[0].id))
     apps: dict[str, Application] = {}
@@ -19,7 +43,7 @@ def merge_applications(
         company = (classification.company or "").strip()
         if not company:
             continue
-        role = (classification.role or "").strip()
+        role = display_role(classification.role, company)
         company_norm = normalize_company(company)
         existing_key = _key_for_thread(apps, company_norm, email.thread_id)
 
@@ -50,9 +74,15 @@ def merge_applications(
                     target = _shell(company, "", missing_key)
                     apps[missing_key] = target
 
-        _apply_message(target, email, classification)
+        _apply_message(target, email, classification, zone)
 
-    return list(apps.values())
+    consolidated = _consolidate(list(apps.values()))
+    for app in consolidated:
+        if since and app.date_applied and app.date_applied < since:
+            earliest = app.earliest_message_day
+            if earliest is None or earliest >= since:
+                app.date_applied = since
+    return consolidated
 
 
 def _shell(company: str, role: str, key: str) -> Application:
@@ -68,30 +98,92 @@ def _key_for_thread(apps: dict[str, Application], company_norm: str, thread_id: 
     return None
 
 
-def _apply_message(app: Application, email: EmailMessage, classification: Classification) -> None:
-    if classification.role and not app.role:
-        app.role = classification.role.strip()
-    day = email.date.date()
-    if classification.status == Status.APPLIED and (app.date_applied is None or day < app.date_applied):
+def _apply_message(
+    app: Application,
+    email: EmailMessage,
+    classification: Classification,
+    zone: ZoneInfo | None,
+) -> None:
+    if not classification.activity_only:
+        app.role = prefer_role_display(app.role, classification.role or "", app.company)
+    day = message_day(email.date, zone)
+    if app.earliest_message_day is None or day < app.earliest_message_day:
+        app.earliest_message_day = day
+    if (
+        not classification.activity_only
+        and classification.status == Status.APPLIED
+        and (app.date_applied is None or day < app.date_applied)
+    ):
         app.date_applied = day
     if app.last_update_ts is None or email.date >= app.last_update_ts:
         app.last_update_ts = email.date
         app.last_update = day
-        app.status = classification.status
-        app.gmail_link = email.gmail_link
-        app.thread_id = email.thread_id
+        if not classification.activity_only:
+            app.status = classification.status
+            app.gmail_link = email.gmail_link
+            app.thread_id = email.thread_id
     if email.thread_id and email.thread_id not in app.thread_ids:
         app.thread_ids.append(email.thread_id)
     if classification.source and app.source in {"", "Email"}:
         app.source = classification.source
-    contact = human_contact(email.from_addr)
-    if contact:
-        app.contact_email = contact
+    if "SENT" in email.label_ids:
+        if not app.contact_email:
+            app.contact_email = human_contact(email.to_addr)
+    else:
+        contact = human_contact(email.from_addr)
+        if contact:
+            app.contact_email = contact
+
+
+def _consolidate(apps: list[Application]) -> list[Application]:
+    grouped: dict[str, list[Application]] = {}
+    for app in apps:
+        grouped.setdefault(normalize_company(app.company), []).append(app)
+    consolidated: list[Application] = []
+    for group in grouped.values():
+        consolidated.extend(_consolidate_company(group))
+    return consolidated
+
+
+def _consolidate_company(group: list[Application]) -> list[Application]:
+    role_apps = [app for app in group if normalize_role(app.role)]
+    blank_apps = [app for app in group if not normalize_role(app.role)]
+    clusters: list[list[Application]] = []
+    for app in role_apps:
+        placed = False
+        for cluster in clusters:
+            if any(roles_similar(app.role, other.role, app.company) for other in cluster):
+                cluster.append(app)
+                placed = True
+                break
+        if not placed:
+            clusters.append([app])
+    merged_roles = [_merge_cluster(cluster) for cluster in clusters]
+    blank = _merge_cluster(blank_apps) if blank_apps else None
+    if blank and len(merged_roles) == 1:
+        return [_merge_cluster([merged_roles[0], blank])]
+    if blank and not merged_roles:
+        return [blank]
+    if blank:
+        return [*merged_roles, blank]
+    return merged_roles
+
+
+def _merge_cluster(cluster: list[Application]) -> Application:
+    target = cluster[0]
+    for extra in cluster[1:]:
+        _absorb(target, extra)
+        target.role = prefer_role_display(target.role, extra.role, target.company)
+    return target
 
 
 def _absorb(target: Application, extra: Application) -> None:
     if extra.date_applied and (target.date_applied is None or extra.date_applied < target.date_applied):
         target.date_applied = extra.date_applied
+    if extra.earliest_message_day and (
+        target.earliest_message_day is None or extra.earliest_message_day < target.earliest_message_day
+    ):
+        target.earliest_message_day = extra.earliest_message_day
     for thread_id in extra.thread_ids:
         if thread_id not in target.thread_ids:
             target.thread_ids.append(thread_id)

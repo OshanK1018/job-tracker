@@ -55,7 +55,7 @@ def test_company_suffix_does_not_create_a_second_row():
     assert apps[0].status == Status.INTERVIEW
 
 
-def test_missing_role_does_not_merge_into_a_known_role_or_another_thread():
+def test_missing_role_threads_join_the_only_role_at_that_company():
     items = [
         (
             message(id="m1", thread_id="role-thread", date=dt("2026-10-20")),
@@ -71,11 +71,36 @@ def test_missing_role_does_not_merge_into_a_known_role_or_another_thread():
         ),
     ]
     apps = merge_applications(items)
+    assert len(apps) == 1
+    assert apps[0].role == "Web Developer"
+    assert apps[0].status == Status.APPLIED
+    assert set(apps[0].thread_ids) == {"role-thread", "blank-a", "blank-b"}
+
+
+def test_missing_role_stays_separate_when_two_roles_conflict():
+    items = [
+        (
+            message(id="m1", thread_id="a", date=dt("2026-10-20")),
+            classification(company="Northwind Labs", role="Web Developer"),
+        ),
+        (
+            message(id="m2", thread_id="b", date=dt("2026-10-21")),
+            classification(company="Northwind Labs", role="Nurse"),
+        ),
+        (
+            message(id="m3", thread_id="c", date=dt("2026-10-22")),
+            classification(company="Northwind Labs", role=None, status=Status.REJECTED),
+        ),
+        (
+            message(id="m4", thread_id="d", date=dt("2026-10-23")),
+            classification(company="Northwind Labs", role="", status=Status.APPLIED),
+        ),
+    ]
+    apps = merge_applications(items)
     assert len(apps) == 3
-    known = next(app for app in apps if app.role == "Web Developer")
-    assert known.status == Status.APPLIED
     blanks = [app for app in apps if not app.role]
-    assert {app.thread_id for app in blanks} == {"blank-a", "blank-b"}
+    assert len(blanks) == 1
+    assert set(blanks[0].thread_ids) == {"c", "d"}
 
 
 def test_missing_role_on_the_same_thread_adopts_a_role_later():

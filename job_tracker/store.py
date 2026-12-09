@@ -148,6 +148,24 @@ class Store:
             return ""
         return row["email"]
 
+    def list_messages(self) -> list[EmailMessage]:
+        rows = self._conn.execute(
+            "SELECT payload, cache_version FROM fetched_messages ORDER BY fetched_at"
+        ).fetchall()
+        messages: list[EmailMessage] = []
+        for row in rows:
+            if row["cache_version"] != FETCH_CACHE_VERSION:
+                continue
+            messages.append(EmailMessage.model_validate_json(row["payload"]))
+        return messages
+
+    def list_classifications(self, version: str) -> dict[str, Classification]:
+        rows = self._conn.execute(
+            "SELECT message_id, payload FROM classifications WHERE version = ?",
+            (version,),
+        ).fetchall()
+        return {row["message_id"]: Classification.model_validate_json(row["payload"]) for row in rows}
+
     def get_meta(self, key: str) -> str | None:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         if row is None:

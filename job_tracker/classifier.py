@@ -30,8 +30,12 @@ CLASSIFY_TOOL = {
             },
             "confidence": {"type": "number"},
             "reason": {"type": "string"},
+            "is_application": {
+                "type": "boolean",
+                "description": "False for retail, marketing, or other mail that is not a job application.",
+            },
         },
-        "required": ["company", "role", "status", "confidence", "reason"],
+        "required": ["company", "role", "status", "confidence", "reason", "is_application"],
     },
 }
 
@@ -71,6 +75,7 @@ interview: they invite the person to a screen, call, or interview.
 needs_action: they ask for a form, assessment, document, or reply.
 Leave company and role empty when the body does not state them. Do not invent them.
 confidence is from 0 to 1. reason is one short sentence about the body.
+Set is_application false for retail, marketing, rewards, and other non-job mail.
 Call the record_classification tool exactly once. Do not answer with only prose."""
 
 
@@ -126,6 +131,9 @@ def classification_from_payload(payload: dict, hints: RuleHints) -> Classificati
     company = _blank_to_none(payload.get("company")) or hints.company
     role = _blank_to_none(payload.get("role")) or hints.role
     reason = str(payload.get("reason") or "").strip() or "Classified from the email body."
+    is_application = payload.get("is_application")
+    if not isinstance(is_application, bool):
+        is_application = None
     return Classification(
         company=company,
         role=role,
@@ -134,6 +142,7 @@ def classification_from_payload(payload: dict, hints: RuleHints) -> Classificati
         reason=reason,
         method="llm",
         source=hints.source or "Email",
+        is_application=is_application,
     )
 
 
@@ -159,10 +168,28 @@ class ModelRequestError(ClassificationError):
     """The model id or request shape was rejected. Do not fall back or retry."""
 
 
+class TokenUsage:
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def add(self, message: object) -> None:
+        self.calls += 1
+        usage = getattr(message, "usage", None)
+        self.input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
+        self.output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+
+    def estimated_usd(self) -> float:
+        # Claude Sonnet 5.5 list price. Counts only; no message text.
+        # https://platform.claude.com/docs/en/models/overview
+        return (self.input_tokens / 1_000_000) * 2 + (self.output_tokens / 1_000_000) * 10
+
+
 class AnthropicClassifier:
     def __init__(self, client: object, model: str):
         self._client = client
         self._model = model
+        self.usage = TokenUsage()
 
     def classify(self, email: EmailMessage, hints: RuleHints) -> Classification:
         # No temperature/top_p/top_k: the SDK and current models reject them.
@@ -210,7 +237,7 @@ class AnthropicClassifier:
 
     def _create(self, **kwargs):
         try:
-            return self._client.messages.create(model=self._model, **REQUEST_SAMPLING, **kwargs)
+            message = self._client.messages.create(model=self._model, **REQUEST_SAMPLING, **kwargs)
         except ModelRequestError:
             raise
         except Exception as exc:
@@ -218,6 +245,8 @@ class AnthropicClassifier:
             if status in {400, 404} or type(exc).__name__ in {"NotFoundError", "BadRequestError"}:
                 raise ModelRequestError(_model_error_message(exc, self._model)) from exc
             raise
+        self.usage.add(message)
+        return message
 
 
 def rules_fallback(email: EmailMessage, hints: RuleHints) -> Classification:
@@ -286,10 +315,12 @@ def classify_email(
     store: Store,
     llm: LLMClient,
     owner_email: str = "",
+    ignore_cache: bool = False,
 ) -> Classification | None:
-    cached = store.get_classification(email.id, LOGIC_VERSION)
-    if cached is not None:
-        return cached
+    if not ignore_cache:
+        cached = store.get_classification(email.id, LOGIC_VERSION)
+        if cached is not None:
+            return cached
     decision = route_email(email, owner_email)
     if decision.action == "skip":
         return None
