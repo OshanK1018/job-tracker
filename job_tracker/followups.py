@@ -1,3 +1,4 @@
+import re
 from datetime import date
 
 from pydantic import BaseModel
@@ -19,6 +20,8 @@ class FollowupResult(BaseModel):
     draft_id: str = ""
     dry_run: bool = False
     app_key: str = ""
+    date_applied: str = ""
+    skipped: str = ""
 
 
 def is_followup_due(app: Application, today: date, quiet_days: int = 10) -> bool:
@@ -34,24 +37,108 @@ def draft_is_fresh(drafted_on: date | None, today: date, redraft_days: int = 7) 
     return (today - drafted_on).days < redraft_days
 
 
+def followup_blocked(app: Application, today: date, *, max_age_days: int = 60) -> bool:
+    """True when this row must never get a draft."""
+    if not app.company.strip() or unknown_employer(app.company) or junk_followup_company(app.company):
+        return True
+    if "no followup" in app.notes.lower().replace("-", ""):
+        return True
+    if app.last_update is not None and (today - app.last_update).days > max_age_days:
+        return True
+    return False
+
+
+def junk_followup_company(company: str) -> bool:
+    text = company.strip().lower()
+    if not text:
+        return True
+    if "test co" in text or text.startswith("join "):
+        return True
+    return any(phrase in text for phrase in ("talent network", "community", "newsletter"))
+
+
 def select_followups(
     applications: list[Application],
     today: date,
     drafted_on: dict[str, date],
     quiet_days: int = 10,
     redraft_days: int = 7,
+    *,
+    limit: int = 10,
+    max_age_days: int = 60,
 ) -> list[Application]:
     selected = []
     for app in applications:
         if not is_followup_due(app, today, quiet_days):
             continue
+        if followup_blocked(app, today, max_age_days=max_age_days):
+            continue
         if draft_is_fresh(drafted_on.get(app.key), today, redraft_days):
             continue
         selected.append(app)
-    return selected
+    selected.sort(key=lambda app: (app.date_applied or date.min, app.company), reverse=True)
+    if limit < 0:
+        return selected
+    return selected[:limit]
 
 
-def render_followup(app: Application) -> DraftText:
+def sign_body(body: str, user_name: str) -> str:
+    name = (user_name or "").strip()
+    if not name:
+        return body
+    if body.rstrip().endswith(name):
+        return body
+    return body.rstrip() + "\n\n" + name
+
+
+def choose_reply_target(messages: list[dict], owner_email: str = "") -> tuple[str, str]:
+    """Most recent usable address, and the latest message's RFC Message-ID.
+
+    Reply-To wins over From. Noreply and ATS or board relays are skipped.
+    """
+    from job_tracker.mail import split_address
+    from job_tracker.quality import is_relay_domain
+
+    ordered = sorted(messages, key=lambda item: int(item.get("internalDate") or 0), reverse=True)
+    rfc_id = _header(ordered[0], "Message-ID") if ordered else ""
+    for message in ordered:
+        for name in ("Reply-To", "From"):
+            addr = _usable_address(_header(message, name), owner_email, split_address, is_relay_domain)
+            if addr:
+                return addr, rfc_id
+    return "", rfc_id
+
+
+def _header(message: dict, name: str) -> str:
+    headers = (message.get("payload") or {}).get("headers") or []
+    for header in headers:
+        if str(header.get("name", "")).lower() == name.lower():
+            return str(header.get("value") or "")
+    return ""
+
+
+def _usable_address(value: str, owner_email: str, split_address, is_relay_domain) -> str:
+    _name, addr = split_address(value)
+    addr = addr.lower()
+    if "@" not in addr:
+        return ""
+    if owner_email and addr == owner_email.lower():
+        return ""
+    local = addr.split("@", 1)[0]
+    if re.search(r"no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply", local):
+        return ""
+    domain = addr.split("@", 1)[1]
+    if is_relay_domain(domain):
+        return ""
+    return addr
+
+
+def unknown_employer(company: str) -> bool:
+    text = company.strip().lower()
+    return text == "unknown" or text.startswith("unknown (")
+
+
+def render_followup(app: Application, user_name: str = "") -> DraftText:
     applied = app.date_applied.isoformat() if app.date_applied else "recently"
     if app.role:
         subject = f"Following up on my {app.role} application"
@@ -66,10 +153,10 @@ def render_followup(app: Application) -> DraftText:
         "or if there is an update on the process.\n\n"
         "Thank you for your time."
     )
-    return DraftText(subject=subject, body=body)
+    return DraftText(subject=subject, body=sign_body(body, user_name))
 
 
-def build_followup_prompt(app: Application, today: date) -> str:
+def build_followup_prompt(app: Application, today: date, user_name: str = "") -> str:
     days = ""
     if app.last_update is not None:
         days = str((today - app.last_update).days)
@@ -87,4 +174,5 @@ def build_followup_prompt(app: Application, today: date) -> str:
         "- Do not say the email has already been sent.\n"
         "- No markdown.\n"
         "- Put the subject and the body in the tool fields.\n"
+        + (f"- End the body with this signature and nothing after it: {user_name}\n" if user_name else "")
     )

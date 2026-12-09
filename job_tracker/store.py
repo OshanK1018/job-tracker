@@ -6,15 +6,22 @@ from job_tracker.constants import FETCH_CACHE_VERSION
 from job_tracker.models import Classification, EmailMessage
 
 
+def open_store(settings) -> "Store":
+    return Store(settings.database_path, store_bodies=settings.store_bodies)
+
+
 class Store:
     """Local cache. Message ids and classifications stay on disk, never in git."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, store_bodies: bool = True):
         self.path = Path(path)
+        self.store_bodies = store_bodies
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path)
         self._conn.row_factory = sqlite3.Row
         self._init()
+        if not store_bodies:
+            self.scrub_message_bodies()
 
     def close(self) -> None:
         self._conn.close()
@@ -52,6 +59,16 @@ class Store:
                 payload TEXT NOT NULL,
                 fetched_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS spend (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day TEXT NOT NULL,
+                command TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                estimated_usd REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -77,6 +94,7 @@ class Store:
     def save_message(self, email: EmailMessage, *, cache_version: str | None = None) -> None:
         """Persist one fetched message immediately so a later crash can resume."""
         version = FETCH_CACHE_VERSION if cache_version is None else cache_version
+        payload = email if self.store_bodies else email.model_copy(update={"body": "", "subject": ""})
         self._conn.execute(
             """
             INSERT INTO fetched_messages (message_id, payload, fetched_at, cache_version)
@@ -86,9 +104,24 @@ class Store:
                 fetched_at = excluded.fetched_at,
                 cache_version = excluded.cache_version
             """,
-            (email.id, email.model_dump_json(), datetime.now(UTC).isoformat(), version),
+            (email.id, payload.model_dump_json(), datetime.now(UTC).isoformat(), version),
         )
         self._conn.commit()
+
+    def scrub_message_bodies(self) -> None:
+        """Drop subjects and bodies already on disk. Ids, addresses, and dates stay."""
+        rows = self._conn.execute("SELECT message_id, payload FROM fetched_messages").fetchall()
+        for row in rows:
+            email = EmailMessage.model_validate_json(row["payload"])
+            if not email.body and not email.subject:
+                continue
+            stripped = email.model_copy(update={"body": "", "subject": ""})
+            self._conn.execute(
+                "UPDATE fetched_messages SET payload = ? WHERE message_id = ?",
+                (stripped.model_dump_json(), row["message_id"]),
+            )
+        self._conn.commit()
+        self._conn.execute("VACUUM")
 
     def get_classification(self, message_id: str, version: str) -> Classification | None:
         row = self._conn.execute(
@@ -165,6 +198,44 @@ class Store:
             (version,),
         ).fetchall()
         return {row["message_id"]: Classification.model_validate_json(row["payload"]) for row in rows}
+
+    def record_spend(
+        self,
+        *,
+        day: str,
+        command: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_usd: float,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO spend (day, command, model, input_tokens, output_tokens, estimated_usd, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (day, command, model, input_tokens, output_tokens, estimated_usd, datetime.now(UTC).isoformat()),
+        )
+        self._conn.commit()
+
+    def total_spend_usd(self) -> float:
+        row = self._conn.execute("SELECT COALESCE(SUM(estimated_usd), 0) AS total FROM spend").fetchone()
+        return float(row["total"])
+
+    def spend_summary(self) -> list[dict[str, object]]:
+        rows = self._conn.execute(
+            """
+            SELECT day, command,
+                   COUNT(*) AS calls,
+                   SUM(input_tokens) AS input_tokens,
+                   SUM(output_tokens) AS output_tokens,
+                   SUM(estimated_usd) AS estimated_usd
+            FROM spend
+            GROUP BY day, command
+            ORDER BY day, command
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_meta(self, key: str) -> str | None:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()

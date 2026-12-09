@@ -168,6 +168,10 @@ class ModelRequestError(ClassificationError):
     """The model id or request shape was rejected. Do not fall back or retry."""
 
 
+class BudgetStopped(Exception):
+    """The next Claude call would cross a configured USD cap."""
+
+
 class TokenUsage:
     calls: int = 0
     input_tokens: int = 0
@@ -186,10 +190,11 @@ class TokenUsage:
 
 
 class AnthropicClassifier:
-    def __init__(self, client: object, model: str):
+    def __init__(self, client: object, model: str, budget: object | None = None):
         self._client = client
         self._model = model
         self.usage = TokenUsage()
+        self.budget = budget
 
     def classify(self, email: EmailMessage, hints: RuleHints) -> Classification:
         # No temperature/top_p/top_k: the SDK and current models reject them.
@@ -208,10 +213,24 @@ class AnthropicClassifier:
                 classification = classification_from_payload(payload, hints)
             except ModelRequestError:
                 raise
+            except BudgetStopped:
+                return self._budget_label(email, hints)
             except ClassificationError:
                 continue
             return apply_body_guard(email, classification)
         return apply_body_guard(email, rules_fallback(email, hints))
+
+    def _budget_label(self, email: EmailMessage, hints: RuleHints) -> Classification:
+        stopped = rules_fallback(email, hints)
+        return apply_body_guard(
+            email,
+            stopped.model_copy(
+                update={
+                    "method": "budget",
+                    "reason": "Claude budget reached. Status came from the body rules.",
+                }
+            ),
+        )
 
     def write_followup(self, prompt: str) -> tuple[str, str]:
         user = "Call the record_followup tool exactly once. Do not answer with only prose.\n\n" + prompt
@@ -231,14 +250,20 @@ class AnthropicClassifier:
                 return subject, body
             except ModelRequestError:
                 raise
+            except BudgetStopped:
+                return followup_fallback(prompt)
             except ClassificationError:
                 continue
         return followup_fallback(prompt)
 
     def _create(self, **kwargs):
+        if self.budget is not None and not self.budget.allow(_request_input_tokens(kwargs)):
+            raise BudgetStopped()
         try:
             message = self._client.messages.create(model=self._model, **REQUEST_SAMPLING, **kwargs)
         except ModelRequestError:
+            raise
+        except BudgetStopped:
             raise
         except Exception as exc:
             status = getattr(exc, "status_code", None)
@@ -246,7 +271,19 @@ class AnthropicClassifier:
                 raise ModelRequestError(_model_error_message(exc, self._model)) from exc
             raise
         self.usage.add(message)
+        if self.budget is not None:
+            self.budget.record_message(message)
         return message
+
+
+def _request_input_tokens(kwargs: dict) -> int:
+    from job_tracker.budget import estimate_input_tokens
+
+    parts = [str(kwargs.get("system") or "")]
+    for message in kwargs.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else ""
+        parts.append(str(content or ""))
+    return estimate_input_tokens("\n".join(parts))
 
 
 def rules_fallback(email: EmailMessage, hints: RuleHints) -> Classification:
@@ -330,7 +367,7 @@ def classify_email(
         result = decision.classification
     else:
         result = apply_body_guard(email, llm.classify(email, decision.hints))
-    if result.method != "fallback":
+    if result.method not in {"fallback", "budget"}:
         store.save_classification(email.id, result, LOGIC_VERSION)
     return result
 

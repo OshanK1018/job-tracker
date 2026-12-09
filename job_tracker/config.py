@@ -39,6 +39,27 @@ def _env_int(name: str, default: int) -> int:
         raise JobTrackerError(f"{name} must be an integer, got {raw!r}.") from exc
 
 
+def _store_bodies_from_env() -> bool:
+    """Actions defaults to headers only. A local run keeps bodies unless told not to."""
+    raw = _env("STORE_BODIES")
+    if raw:
+        return raw.lower() in {"1", "true", "yes"}
+    actions = os.environ.get("GITHUB_ACTIONS", "").strip().lower()
+    if actions in {"1", "true", "yes"}:
+        return False
+    return True
+
+
+def _optional_float(name: str) -> float | None:
+    raw = _env(name)
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise JobTrackerError(f"{name} must be a number, got {raw!r}.") from exc
+
+
 def _env_float(name: str, default: float) -> float:
     raw = _env(name, str(default))
     try:
@@ -58,6 +79,8 @@ class Settings(BaseModel):
     database_path: Path = Path("data/job_tracker.sqlite")
     followup_quiet_days: int = 10
     followup_redraft_days: int = 7
+    followup_max_age_days: int = 60
+    store_bodies: bool = True
     sync_overlap_days: int = 1
     initial_sync_days: int = 14
     timezone: str = "America/New_York"
@@ -70,6 +93,10 @@ class Settings(BaseModel):
     fallback_abort_after: int = 3
     deny_domains: str = ""
     user_name: str = ""
+    anthropic_input_usd_per_mtok: float = 2.0
+    anthropic_output_usd_per_mtok: float = 10.0
+    anthropic_max_usd_per_run: float = 0.25
+    anthropic_max_usd_total: float | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -85,6 +112,8 @@ class Settings(BaseModel):
             database_path=Path(_env("DATABASE_PATH", "data/job_tracker.sqlite")),
             followup_quiet_days=_env_int("FOLLOWUP_QUIET_DAYS", 10),
             followup_redraft_days=_env_int("FOLLOWUP_REDRAFT_DAYS", 7),
+            followup_max_age_days=_env_int("FOLLOWUP_MAX_AGE_DAYS", 60),
+            store_bodies=_store_bodies_from_env(),
             sync_overlap_days=_env_int("SYNC_OVERLAP_DAYS", 1),
             initial_sync_days=_env_int("INITIAL_SYNC_DAYS", 14),
             timezone=_env("TRACKER_TIMEZONE") or _env("TZ") or "America/New_York",
@@ -97,6 +126,10 @@ class Settings(BaseModel):
             fallback_abort_after=_env_int("FALLBACK_ABORT_AFTER", 3),
             deny_domains=_env("JOB_DENY_DOMAINS"),
             user_name=_env("USER_NAME"),
+            anthropic_input_usd_per_mtok=_env_float("ANTHROPIC_INPUT_USD_PER_MILLION", 2.0),
+            anthropic_output_usd_per_mtok=_env_float("ANTHROPIC_OUTPUT_USD_PER_MILLION", 10.0),
+            anthropic_max_usd_per_run=_env_float("ANTHROPIC_MAX_USD_PER_RUN", 0.25),
+            anthropic_max_usd_total=_optional_float("ANTHROPIC_MAX_USD_TOTAL"),
         )
 
     def require_google_files(self) -> None:

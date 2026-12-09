@@ -46,7 +46,11 @@ def test_quiet_flag_prints_counts_only(monkeypatch):
 def test_verbose_followups_include_the_draft(monkeypatch):
     _clear_ci(monkeypatch)
     _stub(monkeypatch, [_sample()])
-    result = runner.invoke(app, ["followups", "--dry-run"])
+    listed = runner.invoke(app, ["followups", "--dry-run"])
+    assert listed.exit_code == 0, listed.output
+    assert "Northwind Labs" in listed.stdout
+    assert "UNIQUE_DRAFT_BODY" not in listed.stdout
+    result = runner.invoke(app, ["followups", "--dry-run", "--with-text"])
     assert result.exit_code == 0, result.output
     assert "Northwind Labs" in result.stdout
     assert "UNIQUE_DRAFT_BODY" in result.stdout
@@ -77,4 +81,16 @@ def test_quiet_logs_ignores_false_ci_values(monkeypatch):
 
 def test_daily_workflow_passes_quiet():
     text = (ROOT / ".github" / "workflows" / "daily.yml").read_text(encoding="utf-8")
-    assert "job-tracker followups --quiet" in text
+    assert "job-tracker daily" in text
+    assert "0 13 * * *" in text
+    assert "job-tracker-private-db-" in text
+    assert "openssl enc -aes-256-cbc -pbkdf2" in text
+    assert "DB_ENCRYPTION_KEY" in text
+    assert 'STORE_BODIES: "false"' in text
+    assert "upload-artifact" not in text
+    assert "not be cached" in text
+    assert "holds full message bodies" not in text
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "contents: read" in ci
+    assert "enable-cache: false" in ci
+    assert "job-tracker-private-db-" not in ci
