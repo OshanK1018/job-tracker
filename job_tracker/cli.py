@@ -116,7 +116,11 @@ def _classify_ambiguous(yes: bool) -> None:
     settings = Settings.from_env()
     store = open_store(settings)
     try:
-        pending = ambiguous_messages(store, parse_deny_domains(settings.deny_domains))
+        pending = ambiguous_messages(
+            store,
+            parse_deny_domains(settings.deny_domains),
+            owner_email=settings.owner_email,
+        )
     finally:
         store.close()
     input_tokens, output_tokens, usd = estimate_ambiguous_spend(len(pending))
@@ -249,7 +253,9 @@ def _print_stats(stats: SyncStats) -> None:
     )
     if stats.budget_stopped:
         typer.echo(
-            "Claude stopped: a budget cap would have been exceeded. The rest of this run did not call Claude."
+            "Warning: Claude budget cap reached. Unlabeled messages stay queued "
+            "for the next sync. Rule guesses were not written to the sheet.",
+            err=True,
         )
 
 

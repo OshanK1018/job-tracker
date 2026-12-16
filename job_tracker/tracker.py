@@ -5,11 +5,13 @@ from job_tracker.mail import human_contact
 from job_tracker.models import Application, Classification, EmailMessage, Status
 from job_tracker.normalize import (
     application_key,
+    company_display_name,
     display_role,
     normalize_company,
     normalize_role,
     prefer_role_display,
     roles_similar,
+    strip_role_decoration,
 )
 
 
@@ -34,13 +36,15 @@ def merge_applications(
     Role-less mail shares one row per company. That row joins the company's
     only role when there is no second role to conflict with. Similar titles
     at the same company are one row. A rejection after an interview stays
-    rejected because the later message wins.
+    rejected because the later message wins. An Unknown (Board) row joins a
+    named employer only for an exact role, or one strong match, and that join
+    does not turn a rejection or interview back into applied.
     """
     ordered = sorted(items, key=lambda pair: (pair[0].date, pair[0].id))
     apps: dict[str, Application] = {}
 
     for email, classification in ordered:
-        company = (classification.company or "").strip()
+        company = company_display_name((classification.company or "").strip())
         if not company:
             continue
         role = display_role(classification.role, company)
@@ -76,7 +80,7 @@ def merge_applications(
 
         _apply_message(target, email, classification, zone)
 
-    consolidated = _consolidate(list(apps.values()))
+    consolidated = _fold_unknown_boards(_consolidate(list(apps.values())))
     for app in consolidated:
         if since and app.date_applied and app.date_applied < since:
             earliest = app.earliest_message_day
@@ -133,6 +137,101 @@ def _apply_message(
         contact = human_contact(email.from_addr)
         if contact:
             app.contact_email = contact
+
+
+# Senior and Junior are different jobs. Only a trailing level marker is a strong match.
+_ROLE_LEVEL_WORDS = frozenset({"i", "ii", "iii", "iv", "level"})
+
+
+def _is_unknown_board(company: str) -> bool:
+    return company.lower().startswith("unknown (")
+
+
+def _roles_exact(left: str, right: str, company: str) -> bool:
+    a = normalize_role(strip_role_decoration(left, company))
+    b = normalize_role(strip_role_decoration(right, company))
+    return bool(a) and a == b
+
+
+def _roles_strong(left: str, right: str, company: str) -> bool:
+    """Near-exact titles. A shared specialty word is not enough."""
+    a = normalize_role(strip_role_decoration(left, company))
+    b = normalize_role(strip_role_decoration(right, company))
+    if not a or not b or a == b:
+        return False
+    left_words, right_words = set(a.split()), set(b.split())
+    extras = (left_words - right_words) | (right_words - left_words)
+    if not extras or not extras <= _ROLE_LEVEL_WORDS:
+        return False
+    base_left = left_words - _ROLE_LEVEL_WORDS
+    base_right = right_words - _ROLE_LEVEL_WORDS
+    return bool(base_left) and base_left == base_right
+
+
+def _unique_board_match(extra: Application, named: list[Application]) -> Application | None:
+    if not normalize_role(extra.role):
+        return None
+    exact: list[Application] = []
+    strong: list[Application] = []
+    for app in named:
+        if not normalize_role(app.role):
+            continue
+        if _roles_exact(extra.role, app.role, app.company):
+            exact.append(app)
+        elif _roles_strong(extra.role, app.role, app.company):
+            strong.append(app)
+    if len(exact) == 1:
+        return exact[0]
+    if not exact and len(strong) == 1:
+        return strong[0]
+    return None
+
+
+def _is_bare_unknown(company: str) -> bool:
+    return normalize_company(company) == "unknown"
+
+
+def _unique_exact_match(extra: Application, named: list[Application]) -> Application | None:
+    if not normalize_role(extra.role):
+        return None
+    exact = [
+        app for app in named if normalize_role(app.role) and _roles_exact(extra.role, app.role, app.company)
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    return None
+
+
+def _fold_unknown_boards(apps: list[Application]) -> list[Application]:
+    """Join an Unknown row only when the employer match is exact, or uniquely strong for a board."""
+    named = [app for app in apps if not _is_unknown_board(app.company) and not _is_bare_unknown(app.company)]
+    boards = [app for app in apps if _is_unknown_board(app.company)]
+    bare = [app for app in apps if _is_bare_unknown(app.company)]
+    kept_unknown: list[Application] = []
+    for extra in boards:
+        match = _unique_board_match(extra, named)
+        if match is None:
+            kept_unknown.append(extra)
+            continue
+        _absorb_board(match, extra)
+        match.role = prefer_role_display(match.role, extra.role, match.company)
+    for extra in bare:
+        match = _unique_exact_match(extra, named)
+        if match is None:
+            kept_unknown.append(extra)
+            continue
+        _absorb_board(match, extra)
+        match.role = prefer_role_display(match.role, extra.role, match.company)
+    return named + kept_unknown
+
+
+def _absorb_board(target: Application, extra: Application) -> None:
+    """Keep a rejection or interview when the board row only says applied."""
+    keep_status = target.status in {Status.REJECTED, Status.INTERVIEW} and extra.status == Status.APPLIED
+    saved = (target.status, target.last_update, target.last_update_ts, target.gmail_link, target.thread_id)
+    _absorb(target, extra)
+    if keep_status and target.status == Status.APPLIED:
+        target.status, target.last_update, target.last_update_ts, target.gmail_link, target.thread_id = saved
 
 
 def _consolidate(apps: list[Application]) -> list[Application]:

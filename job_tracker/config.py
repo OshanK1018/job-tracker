@@ -94,8 +94,9 @@ class Settings(BaseModel):
     deny_domains: str = ""
     relay_domains: str = ""
     user_name: str = ""
-    anthropic_input_usd_per_mtok: float = 2.0
-    anthropic_output_usd_per_mtok: float = 10.0
+    # None means "use the price table for anthropic_model".
+    anthropic_input_usd_per_mtok: float | None = None
+    anthropic_output_usd_per_mtok: float | None = None
     anthropic_max_usd_per_run: float = 0.25
     anthropic_max_usd_total: float | None = None
 
@@ -128,8 +129,8 @@ class Settings(BaseModel):
             deny_domains=_env("JOB_DENY_DOMAINS"),
             relay_domains=_env("JOB_RELAY_DOMAINS"),
             user_name=_env("USER_NAME"),
-            anthropic_input_usd_per_mtok=_env_float("ANTHROPIC_INPUT_USD_PER_MILLION", 2.0),
-            anthropic_output_usd_per_mtok=_env_float("ANTHROPIC_OUTPUT_USD_PER_MILLION", 10.0),
+            anthropic_input_usd_per_mtok=_optional_float("ANTHROPIC_INPUT_USD_PER_MILLION"),
+            anthropic_output_usd_per_mtok=_optional_float("ANTHROPIC_OUTPUT_USD_PER_MILLION"),
             anthropic_max_usd_per_run=_env_float("ANTHROPIC_MAX_USD_PER_RUN", 0.25),
             anthropic_max_usd_total=_optional_float("ANTHROPIC_MAX_USD_TOTAL"),
         )

@@ -169,11 +169,60 @@ def _publish_run_meta(sheets, store: Store, today: date) -> None:
     sheets.write_meta({"total_usd": f"{total:.6f}", "last_sync": today.isoformat()})
 
 
+def _retry_unlabeled(gmail, store: Store, consider, owner_email: str, denylist: set[str]) -> None:
+    """Classify saved messages that still need Claude, even outside the sync window."""
+    from job_tracker.quality import pre_claude_skip
+
+    labels = store.list_classifications(LOGIC_VERSION)
+    refetch: list[str] = []
+    for email in store.list_messages():
+        if email.id in labels:
+            continue
+        if pre_claude_skip(email, denylist):
+            _save_skip(store, email, "denylist")
+            continue
+        if not email.body:
+            refetch.append(email.id)
+            continue
+        decision = route_email(email, owner_email)
+        if decision.action == "skip":
+            _save_skip(store, email, decision.skip_reason or "rules")
+            continue
+        if decision.action == "llm":
+            consider(email, True)
+    if refetch and hasattr(gmail, "get_messages"):
+        gmail.get_messages(refetch, on_message=lambda message: consider(message, False))
+
+
 def _cached_message_is_usable(store: Store, email: EmailMessage) -> bool:
     """A header-only row is enough when its classification is already stored."""
     if getattr(store, "store_bodies", True) or email.body:
         return True
     return store.get_classification(email.id, LOGIC_VERSION) is not None
+
+
+def _save_skip(store: Store, email: EmailMessage, reason: str) -> None:
+    """Remember a rule skip under LOGIC_VERSION so a later run does not download it again.
+
+    Bump LOGIC_VERSION when routing rules change. An old marker would keep
+    skipping a message that the new rules should classify.
+    """
+    from job_tracker.models import Status
+
+    store.save_classification(
+        email.id,
+        Classification(
+            company=None,
+            role=None,
+            status=Status.APPLIED,
+            confidence=0.99,
+            reason=reason,
+            method="rules",
+            source="Email",
+            is_application=False,
+        ),
+        LOGIC_VERSION,
+    )
 
 
 def _classify_one(
@@ -184,15 +233,26 @@ def _classify_one(
     store: Store,
     llm: LLMClient,
     owner_email: str,
+    denylist: set[str],
 ) -> None:
+    from job_tracker.quality import pre_claude_skip
+
     stats.fetched += 1
     cached = store.get_classification(email.id, LOGIC_VERSION)
     if cached is not None:
         stats.cached += 1
+        if cached.is_application is False:
+            stats.excluded += 1
+            return
         pairs.append((email, cached))
+        return
+    if pre_claude_skip(email, denylist):
+        _save_skip(store, email, "denylist")
+        stats.excluded += 1
         return
     decision = route_email(email, owner_email)
     if decision.action == "skip":
+        _save_skip(store, email, decision.skip_reason or "rules")
         stats.excluded += 1
         return
     result = classify_email(email, store=store, llm=llm, owner_email=owner_email)
@@ -200,6 +260,8 @@ def _classify_one(
         stats.excluded += 1
         return
     _count_method(stats, result.method)
+    if result.method == "budget":
+        return
     pairs.append((email, result))
 
 
@@ -293,11 +355,20 @@ def build_sheet_update(
             continue
         decision = route_email(email, owner_email)
         if decision.action == "skip":
+            _save_skip(store, email, decision.skip_reason or "rules")
+            stats.excluded += 1
+            continue
+        from job_tracker.quality import pre_claude_skip
+
+        if pre_claude_skip(email, parse_deny_domains("")):
+            _save_skip(store, email, "denylist")
             stats.excluded += 1
             continue
         result = classify_email(email, store=store, llm=llm, owner_email=owner_email)
-        if result is None:
+        if result is None or result.method == "budget":
             stats.excluded += 1
+            if result is not None:
+                _count_method(stats, result.method)
             continue
         _count_method(stats, result.method)
         classified.append((email, result))
@@ -564,8 +635,12 @@ def _run(
         stats = SyncStats()
         existing = sheets.read_rows()
         fallback_streak = [0]
+        seen: set[str] = set()
 
         def consider(email: EmailMessage, from_cache: bool) -> None:
+            if email.id in seen:
+                return
+            seen.add(email.id)
             if from_cache:
                 stats.messages_cached += 1
             else:
@@ -578,6 +653,7 @@ def _run(
                 store=store,
                 llm=llm,
                 owner_email=settings.owner_email,
+                denylist=denylist,
             )
             if len(pairs) == before:
                 return
@@ -588,6 +664,7 @@ def _run(
             )
 
         try:
+            _retry_unlabeled(gmail, store, consider, settings.owner_email, denylist)
             collect_messages(gmail, store, build_search_query(since), consider)
         except Exception as fetch_error:
             try:
@@ -626,7 +703,8 @@ def _run(
             user_name=settings.user_name,
         )
         _copy_usage(stats, llm)
-        store.set_meta("last_sync", today.isoformat())
+        if not stats.budget_stopped:
+            store.set_meta("last_sync", today.isoformat())
         _publish_run_meta(sheets, store, today)
         return stats
     finally:
@@ -793,12 +871,26 @@ def _matches_application(old, apps, normalize_company, roles_similar) -> bool:
     return False
 
 
-def ambiguous_messages(store: Store, denylist: set[str]) -> list[tuple[EmailMessage, Classification]]:
+def ambiguous_messages(
+    store: Store,
+    denylist: set[str],
+    *,
+    owner_email: str = "",
+) -> list[tuple[EmailMessage, Classification | None]]:
+    from job_tracker.quality import pre_claude_skip
+
     labels = store.list_classifications(LOGIC_VERSION)
-    found = []
+    found: list[tuple[EmailMessage, Classification | None]] = []
     for email in store.list_messages():
         label = labels.get(email.id)
-        if label is not None and ambiguous_for_model(email, label, denylist):
+        if label is None:
+            if not email.body or pre_claude_skip(email, denylist):
+                continue
+            decision = route_email(email, owner_email)
+            if decision.action == "llm":
+                found.append((email, None))
+            continue
+        if ambiguous_for_model(email, label, denylist):
             found.append((email, label))
     return found
 
@@ -834,6 +926,10 @@ def run_daily(
             llm=llm,
             store=store,
         )
+        if stats.budget_stopped:
+            writer = sheets or build_sheets_client(settings)
+            writer.write_tab("Follow-ups", followup_tab_rows([]))
+            return stats, []
         results = run_followups(
             settings,
             dry_run=False,

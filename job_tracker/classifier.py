@@ -56,12 +56,26 @@ FOLLOWUP_TOOL = {
 
 # Sonnet 5.5 rejects tool_choice type "tool" and "any". auto + strict is the documented path.
 TOOL_CHOICE_AUTO = {"type": "auto"}
-REQUEST_SAMPLING = {
-    "max_tokens": MAX_OUTPUT_TOKENS,
-    "thinking": {"type": "between_tools"},
-    "output_config": {"effort": "low"},
-    "tool_choice": TOOL_CHOICE_AUTO,
-}
+
+
+def request_sampling(model: str) -> dict:
+    """Sonnet 5.5 uses between_tools. Haiku 5.5 rejects that and wants adaptive.
+
+    https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide
+    """
+    if "haiku" in (model or "").lower():
+        thinking = {"type": "adaptive"}
+    else:
+        thinking = {"type": "between_tools"}
+    return {
+        "max_tokens": MAX_OUTPUT_TOKENS,
+        "thinking": thinking,
+        "output_config": {"effort": "low"},
+        "tool_choice": TOOL_CHOICE_AUTO,
+    }
+
+
+REQUEST_SAMPLING = request_sampling("claude-sonnet-5-5")
 
 SYSTEM_PROMPT = """You classify one job-application email for a personal tracker.
 The subject line is not evidence of status. These subjects are often rejections:
@@ -260,7 +274,9 @@ class AnthropicClassifier:
         if self.budget is not None and not self.budget.allow(_request_input_tokens(kwargs)):
             raise BudgetStopped()
         try:
-            message = self._client.messages.create(model=self._model, **REQUEST_SAMPLING, **kwargs)
+            message = self._client.messages.create(
+                model=self._model, **request_sampling(self._model), **kwargs
+            )
         except ModelRequestError:
             raise
         except BudgetStopped:

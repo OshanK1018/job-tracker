@@ -1,8 +1,9 @@
 # Bump this whenever classification behavior changes: sender rules, body-status
 # phrases, routing in job_tracker/rules.py, or the classifier prompt.
-# The sqlite cache key includes this string. Leaving it unchanged reuses stale
-# statuses after a logic change. tests/test_logic_version.py hashes rules.py
-# and CONTRIBUTING.md explains the same step.
+# The sqlite cache key includes this string. Skip markers (is_application false)
+# are stored under it too. Leaving it unchanged reuses stale statuses and keeps
+# those markers, so a message stays skipped after the routing rules change.
+# tests/test_logic_version.py hashes rules.py and CONTRIBUTING.md explains the same step.
 LOGIC_VERSION = "1"
 
 # Bump when parse_gmail_message changes. Cached bodies from an older version
