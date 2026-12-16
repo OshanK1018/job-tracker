@@ -3,9 +3,46 @@ import re
 from job_tracker.constants import MISSING_ROLE
 
 _COMPANY_SUFFIX = re.compile(r"\b(incorporated|inc|llc|ltd|limited|corp|corporation|company|co|plc)\b")
+_UNKNOWN_BOARD = re.compile(r"(?i)^unknown\s*\(([^)]+)\)\s*$")
+_RECRUITING_TEAM = re.compile(r"^(?:the\s+)?(.+?)\s+(?:recruitment|recruiting|talent acquisition)\s+team$")
+_RECRUITING_TEAM_DISPLAY = re.compile(
+    r"(?i)^(?:the\s+)?(.+?)\s+(?:recruitment|recruiting|talent acquisition)\s+team$"
+)
+
+# Abbreviations that are the same employer. Roles stay on their own rows.
+_COMPANY_ALIASES = {
+    "mta": "metropolitan transportation authority",
+}
+
+_CANONICAL_COMPANY = {
+    "metropolitan transportation authority": "Metropolitan Transportation Authority",
+}
 
 
 def normalize_company(name: str) -> str:
+    raw = (name or "").strip()
+    unknown = _UNKNOWN_BOARD.match(raw)
+    if unknown:
+        board = _company_key(unknown.group(1))
+        return f"unknown {board}".strip()
+    text = _company_key(raw)
+    team = _RECRUITING_TEAM.match(text)
+    if team:
+        text = team.group(1).strip()
+    return _COMPANY_ALIASES.get(text, text)
+
+
+def company_display_name(name: str) -> str:
+    """Prefer the employer over an abbreviation or a recruiting-team label."""
+    stripped = name.strip()
+    team = _RECRUITING_TEAM_DISPLAY.match(stripped)
+    if team:
+        stripped = team.group(1).strip()
+    canonical = _CANONICAL_COMPANY.get(normalize_company(stripped))
+    return canonical or stripped
+
+
+def _company_key(name: str) -> str:
     text = re.sub(r"\([^)]*\)", " ", name)
     text = re.sub(r"(?i)\bheadquarters\b", " ", text)
     text = text.lower().replace("&", " and ")

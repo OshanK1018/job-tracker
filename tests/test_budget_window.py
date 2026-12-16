@@ -12,8 +12,10 @@ from job_tracker.models import Status
 from job_tracker.pipeline import ambiguous_messages, run_classify_ambiguous, run_daily, run_sync
 from job_tracker.quality import (
     DEFAULT_DENY_DOMAINS,
+    is_non_job,
     is_relay_domain,
     pre_claude_skip,
+    resolve_company_and_source,
     sanitize_company,
     sanitize_role,
 )
@@ -242,7 +244,8 @@ def test_company_and_role_cleanup_and_unknown_board_fold():
     by_company = {app.company: app for app in apps}
     assert "Unknown (Indeed)" not in by_company
     assert by_company["Northwind Labs"].status == Status.REJECTED
-    assert len([app for app in apps if "mta" in app.company.lower()]) == 1
+    assert by_company["Metropolitan Transportation Authority"].role == "Operator"
+    assert len([app for app in apps if app.company == "Metropolitan Transportation Authority"]) == 1
 
 
 def test_notification_address_is_not_a_followup_recipient():
@@ -295,4 +298,275 @@ def test_daily_skips_drafts_when_the_budget_stops(tmp_path):
     assert stats.budget_stopped is True
     assert results == []
     assert gmail.drafts == []
+    store.close()
+
+
+def test_hiring_senders_reach_claude_and_indeed_alerts_still_drop():
+    deny = set(DEFAULT_DENY_DOMAINS)
+    amazon = message(
+        from_addr="Amazon Jobs <no-reply@mail.amazon.jobs>",
+        subject="Complete your assessment",
+        body="Your application received. You are a candidate for the interview.",
+    )
+    modern = message(
+        from_addr="Modern Hire <news@mail.modernhire.com>",
+        subject="Interview invitation",
+        body="Please join us for an interview.",
+    )
+    hirevue = message(
+        from_addr="HireVue <email@e.hirevue.com>",
+        subject="Assessment ready",
+        body="Your assessment is ready.",
+    )
+    successfactors = message(
+        from_addr="SuccessFactors <email@sfcustomeremail.com>",
+        subject="Application received",
+        body="A candidate update is waiting.",
+    )
+    for hiring in (amazon, modern, hirevue, successfactors):
+        assert pre_claude_skip(hiring, deny) == ""
+        assert is_non_job(hiring, classification(), deny) == ""
+
+    invitation = message(
+        from_addr="Indeed <jobs@match.indeed.com>",
+        subject="You have been invited",
+        body="Invitation to apply. We would like to interview you.",
+    )
+    alert = message(
+        from_addr="Indeed <jobs@match.indeed.com>",
+        subject="Jobs you may like",
+        body="New jobs match your search. Job alert.",
+    )
+    retail = message(
+        from_addr="Target <deals@em.target.com>",
+        subject="Shop now",
+        body="Unsubscribe from these offers.",
+    )
+    assert pre_claude_skip(invitation, deny) == ""
+    assert is_non_job(invitation, classification(), deny) == ""
+    assert pre_claude_skip(alert, deny) == "denylist"
+    assert pre_claude_skip(retail, set()) == "promo_sender"
+
+
+def test_unknown_board_fold_is_exact_and_keeps_a_rejection():
+    apps = merge_applications(
+        [
+            (
+                message(id="m1", thread_id="t1", date=dt("2026-10-01")),
+                classification(
+                    company="Mercury",
+                    role="Customer Support Specialist",
+                    status=Status.REJECTED,
+                ),
+            ),
+            (
+                message(id="m2", thread_id="t2", date=dt("2026-09-15")),
+                classification(company="Mercury", role="", status=Status.APPLIED),
+            ),
+            (
+                message(id="m3", thread_id="t3", date=dt("2026-10-02")),
+                classification(company="NYU Langone", role="Registered Nurse", status=Status.INTERVIEW),
+            ),
+            (
+                message(id="m4", thread_id="t4", date=dt("2026-09-20")),
+                classification(company="NYU Langone", role="", status=Status.APPLIED),
+            ),
+            (
+                message(id="m5", thread_id="t5", date=dt("2026-10-03")),
+                classification(
+                    company="Unknown (ZipRecruiter)",
+                    role="Warehouse Associate",
+                    status=Status.APPLIED,
+                ),
+            ),
+            (
+                message(id="m6", thread_id="t6", date=dt("2026-09-25")),
+                classification(company="Unknown (ZipRecruiter)", role="", status=Status.APPLIED),
+            ),
+            (
+                message(id="m7", thread_id="t7", date=dt("2026-11-01")),
+                classification(
+                    company="Unknown (Indeed)",
+                    role="Customer Experience Specialist, Phone Support",
+                    status=Status.APPLIED,
+                ),
+            ),
+            (
+                message(id="m8", thread_id="t8", date=dt("2026-11-02")),
+                classification(
+                    company="Unknown (Craigslist)",
+                    role="Secretary / Legal Assistant",
+                    status=Status.APPLIED,
+                ),
+            ),
+            (
+                message(id="m9", thread_id="t9", date=dt("2026-10-04")),
+                classification(
+                    company="New York Legal Staffing",
+                    role="Legal Assistant",
+                    status=Status.APPLIED,
+                ),
+            ),
+            (
+                message(id="m10", thread_id="t10", date=dt("2026-09-01")),
+                classification(company="MTA", role="Operator", status=Status.APPLIED),
+            ),
+            (
+                message(id="m11", thread_id="t11", date=dt("2026-09-02")),
+                classification(
+                    company="Metropolitan Transportation Authority",
+                    role="Conductor",
+                    status=Status.REJECTED,
+                ),
+            ),
+        ]
+    )
+    by_role = {(app.company, app.role): app for app in apps}
+    mercury = by_role[("Mercury", "Customer Support Specialist")]
+    assert mercury.status == Status.REJECTED
+    assert "t2" in mercury.thread_ids
+    assert ("Mercury", "") not in by_role
+    langone = by_role[("NYU Langone", "Registered Nurse")]
+    assert langone.status == Status.INTERVIEW
+    assert "t4" in langone.thread_ids
+    zip_row = by_role[("Unknown (ZipRecruiter)", "Warehouse Associate")]
+    assert "t6" in zip_row.thread_ids
+    assert ("Unknown (ZipRecruiter)", "") not in by_role
+    assert ("Unknown (Indeed)", "Customer Experience Specialist, Phone Support") in by_role
+    assert ("Unknown (Craigslist)", "Secretary / Legal Assistant") in by_role
+    assert ("New York Legal Staffing", "Legal Assistant") in by_role
+    mta = [app for app in apps if app.company == "Metropolitan Transportation Authority"]
+    assert {app.role for app in mta} == {"Operator", "Conductor"}
+    assert len(mta) == 2
+
+
+def test_a_unique_strong_board_role_folds_and_two_exact_matches_do_not():
+    unique = merge_applications(
+        [
+            (
+                message(id="m1", thread_id="t1", date=dt("2026-10-01")),
+                classification(company="Northwind Labs", role="Nurse", status=Status.REJECTED),
+            ),
+            (
+                message(id="m2", thread_id="t2", date=dt("2026-10-08")),
+                classification(company="Unknown (Indeed)", role="Senior Nurse", status=Status.APPLIED),
+            ),
+        ]
+    )
+    assert len(unique) == 1
+    assert unique[0].company == "Northwind Labs"
+    assert unique[0].status == Status.REJECTED
+    assert "t2" in unique[0].thread_ids
+
+    ambiguous = merge_applications(
+        [
+            (
+                message(id="m1", thread_id="t1", date=dt("2026-10-01")),
+                classification(company="Northwind Labs", role="Nurse", status=Status.APPLIED),
+            ),
+            (
+                message(id="m3", thread_id="t3", date=dt("2026-10-02")),
+                classification(company="Cedar Clinic", role="Nurse", status=Status.APPLIED),
+            ),
+            (
+                message(id="m4", thread_id="t4", date=dt("2026-10-09")),
+                classification(company="Unknown (Indeed)", role="Nurse", status=Status.REJECTED),
+            ),
+        ]
+    )
+    assert {app.company for app in ambiguous} == {"Northwind Labs", "Cedar Clinic", "Unknown (Indeed)"}
+    unknown = next(app for app in ambiguous if app.company == "Unknown (Indeed)")
+    assert unknown.status == Status.REJECTED
+
+
+def test_ats_and_recruiting_team_names_are_not_the_employer():
+    assert sanitize_company("The Aston Carter Recruitment Team") == "Aston Carter"
+    assert sanitize_company("Applytojob") is None
+    assert sanitize_company("Bamboohr") is None
+    assert sanitize_company("BambooHR") is None
+    home, source = resolve_company_and_source(
+        message(
+            from_addr="Home Surplus <noreply@bamboohr.com>",
+            subject="Your application to Home Surplus",
+            body="We received your application.",
+        ),
+        "Bamboohr",
+        "Email",
+    )
+    assert home == "Home Surplus"
+    assert source == "BambooHR"
+    unknown, source = resolve_company_and_source(
+        message(
+            from_addr="JazzHR <noreply@applytojob.com>",
+            subject="Thanks for applying",
+            body="We received your application.",
+        ),
+        "Applytojob",
+        "Email",
+    )
+    assert unknown == "Unknown"
+    assert source == "JazzHR"
+    apps = merge_applications(
+        [
+            (
+                message(id="m1", thread_id="t1", date=dt("2026-10-01")),
+                classification(company="Aston Carter", role="Recruiter", status=Status.APPLIED),
+            ),
+            (
+                message(id="m2", thread_id="t2", date=dt("2026-10-02")),
+                classification(
+                    company="The Aston Carter Recruitment Team",
+                    role="Recruiter",
+                    status=Status.REJECTED,
+                ),
+            ),
+        ]
+    )
+    assert len(apps) == 1
+    assert apps[0].company == "Aston Carter"
+    assert apps[0].status == Status.REJECTED
+
+
+def test_rule_skip_is_not_downloaded_again_when_bodies_are_omitted(tmp_path):
+    noise = message(
+        id="noise",
+        thread_id="t-noise",
+        from_addr="ZipRecruiter <alerts@ziprecruiter.com>",
+        subject="Jobs you might like",
+        body="Recommended job for you.",
+    )
+
+    class _ListGmail:
+        def __init__(self):
+            self.fetched: list[str] = []
+
+        def list_message_refs(self, query):
+            return [{"id": noise.id, "threadId": noise.thread_id}]
+
+        def get_messages(self, message_ids, on_message=None):
+            found = []
+            for message_id in message_ids:
+                self.fetched.append(message_id)
+                if on_message is not None:
+                    on_message(noise)
+                found.append(noise)
+            return found
+
+    store = Store(tmp_path / "skip.sqlite", store_bodies=False)
+    gmail = _ListGmail()
+    sheets = _Sheets([list(SHEET_HEADERS)])
+    settings = _settings(tmp_path)
+    from helpers import StubLLM
+
+    run_sync(settings, today=TODAY, gmail=gmail, sheets=sheets, llm=StubLLM(), store=store)
+    saved = store.get_classification(noise.id, LOGIC_VERSION)
+    assert saved is not None
+    assert saved.is_application is False
+    assert saved.method == "rules"
+    assert store.get_message(noise.id).body == ""
+    assert gmail.fetched == ["noise"]
+
+    gmail.fetched.clear()
+    run_sync(settings, today=TODAY, gmail=gmail, sheets=sheets, llm=StubLLM(), store=store)
+    assert gmail.fetched == []
     store.close()

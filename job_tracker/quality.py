@@ -51,15 +51,44 @@ DEFAULT_DENY_DOMAINS = (
 
 # Hosts that are promos even when the parent domain is an ATS or a board.
 # indeed.com itself stays, so a real Indeed confirmation is not dropped.
+# match.indeed.com is not listed: invitations go to Claude, and only a clear
+# job alert with no application context is dropped.
 _ALERT_HOSTS = (
     "jobalert.indeed.com",
-    "match.indeed.com",
     "connect.dice.com",
     "em.linkedin.com",
     "newsletters.nyc.gov",
     "notification.capitalone.com",
     "communication.capitalone.com",
     "prospect.salliemae.com",
+)
+
+# Follow-up recipients. match.indeed.com stays blocked here even though a
+# message from that host can still be a real invitation.
+_RECIPIENT_BLOCK_HOSTS = _ALERT_HOSTS + ("match.indeed.com",)
+
+# Career sites and assessment vendors. mail. and e. subdomains of these hosts
+# are hiring mail, not marketing.
+_HIRING_SENDER_DOMAINS = (
+    "amazon.jobs",
+    "modernhire.com",
+    "hirevue.com",
+    "sfcustomeremail.com",
+    "successfactors.com",
+    "sapsf.com",
+    "sparkhire.com",
+    "vidcruiter.com",
+    "codility.com",
+    "hackerrank.com",
+    "codesignal.com",
+    "harver.com",
+    "pymetrics.com",
+    "criteriacorp.com",
+    "testgorilla.com",
+    "paradox.ai",
+    "myinterview.com",
+    "outmatch.com",
+    "talview.com",
 )
 
 # Leftmost label of a marketing subdomain. Compared only when the mail has no ATS signal.
@@ -79,6 +108,8 @@ _ATS_DOMAINS = (
     "jobvite.com",
     "taleo.net",
     "bamboohr.com",
+    "applytojob.com",
+    "jazzhr.com",
     "ziprecruiter.com",
     "indeed.com",
     "linkedin.com",
@@ -106,6 +137,8 @@ _BOARD_NAMES = {
     "jobvite.com": "Jobvite",
     "taleo.net": "Taleo",
     "bamboohr.com": "BambooHR",
+    "applytojob.com": "JazzHR",
+    "jazzhr.com": "JazzHR",
     "careerplug.com": "CareerPlug",
     "paylocity.com": "Paylocity",
     "ultipro.com": "UKG",
@@ -378,9 +411,18 @@ def _host_matches(domain: str, hosts: tuple[str, ...]) -> bool:
 def pre_claude_skip(email: EmailMessage, denylist: set[str]) -> str:
     """Drop retail, courses, and board promos before a Claude call.
 
-    ATS confirmations stay. gmail.com is not a denylisted domain.
+    ATS confirmations and hiring vendors stay. gmail.com is not a denylisted
+    domain. match.indeed.com is dropped only when it is a job alert with no
+    application or invitation context.
     """
     domain = sender_domain(email.from_addr)
+    text = f"{email.subject}\n{email.body}".lower()
+    if _is_hiring_sender(domain):
+        return ""
+    if _host_matches(domain, ("match.indeed.com",)):
+        if _clear_job_alert(text):
+            return "denylist"
+        return ""
     if _host_matches(domain, _ALERT_HOSTS):
         return "denylist"
     if _is_ats(domain):
@@ -389,7 +431,6 @@ def pre_claude_skip(email: EmailMessage, denylist: set[str]) -> str:
     blocked = registered in denylist or _host_matches(domain, tuple(denylist))
     if blocked:
         return "denylist"
-    text = f"{email.subject}\n{email.body}".lower()
     if _has_strong_application_signal(text):
         return ""
     if _promo_sender(email):
@@ -407,7 +448,7 @@ def is_marketing_recipient(address: str) -> bool:
     domain = addr.split("@", 1)[1]
     if domain.startswith("notification.") or domain.startswith("notifications."):
         return True
-    if _host_matches(domain, _ALERT_HOSTS):
+    if _host_matches(domain, _RECIPIENT_BLOCK_HOSTS):
         return True
     registered = registrable_domain(domain)
     return registered in set(DEFAULT_DENY_DOMAINS) or _host_matches(domain, DEFAULT_DENY_DOMAINS)
@@ -434,12 +475,14 @@ def is_non_job(
             owner_email=owner_email,
         )
     domain = sender_domain(email.from_addr)
+    text = f"{email.subject}\n{email.body}".lower()
+    if _is_hiring_sender(domain) and _has_hiring_context(text):
+        return ""
     early = pre_claude_skip(email, denylist)
     if early:
         return early
     if _is_ats(domain):
         return ""
-    text = f"{email.subject}\n{email.body}".lower()
     signal = _has_strong_application_signal(text)
     if _promo_sender(email) and not signal:
         return "promo_sender"
@@ -587,7 +630,7 @@ def _recipient_company(to_header: str) -> str | None:
 
 
 def _company_from_domain(domain: str) -> str | None:
-    if not domain:
+    if not domain or _is_ats(domain) or _is_hiring_sender(domain):
         return None
     label = registrable_domain(domain).split(".")[0]
     if not label or label in _WEBMAIL_DOMAINS or label in {"gmail", "yahoo", "outlook", "hotmail"}:
@@ -879,7 +922,7 @@ def sanitize_company(
     owner_email: str = "",
 ) -> str | None:
     """Drop markdown, URLs, and sentence fragments. Prefer a clean display name."""
-    display = _strip_ats_company(_agent_brand(_display_company(from_header) or ""))
+    display = _polish_company(_strip_ats_company(_agent_brand(_display_company(from_header) or "")))
     if _same_party(display or "", user_name, owner_email):
         display = ""
     had_link = bool(raw) and ("http" in raw.lower() or "](" in raw)
@@ -933,16 +976,28 @@ def resolve_company_and_source(
         user_name=user_name,
         owner_email=owner_email,
     )
+    if _is_ats_name(company or ""):
+        company = None
     if board and (not company or _looks_like_board(company)):
-        employer = sanitize_company(
+        employer = _employer_not_ats(
             _employer_from_text(email.subject, email.body),
-            "",
+            _employer_display_name(email),
             user_name=user_name,
             owner_email=owner_email,
         )
         if employer and not _looks_like_board(employer):
             return employer, board
-        return f"Unknown ({board})", board
+        if board in _JOB_BOARDS:
+            return f"Unknown ({board})", board
+        return "Unknown", board
+    if not company and _is_ats_name(raw_company or ""):
+        employer = _employer_not_ats(
+            _employer_from_text(email.subject, email.body),
+            _employer_display_name(email),
+            user_name=user_name,
+            owner_email=owner_email,
+        )
+        return employer or "Unknown", board or raw_source or "Email"
     sender_name, _addr = split_address(email.from_addr)
     local = _addr.split("@", 1)[0].lower() if "@" in (_addr or "") else ""
     generic_local = local in {"jobs", "careers", "hiring", "hr", "info", "recruiting", "talent"}
@@ -1031,6 +1086,54 @@ def _has_strong_application_signal(text: str) -> bool:
     return any(phrase in text for phrase in _STRONG_APPLICATION)
 
 
+def _has_hiring_context(text: str) -> bool:
+    return any(phrase in text for phrase in _HIRING_CONTEXT)
+
+
+def _clear_job_alert(text: str) -> bool:
+    """A board digest with no application or invitation language."""
+    if any(phrase in text for phrase in _APPLICATION_OR_INVITATION):
+        return False
+    return any(phrase in text for phrase in _JOB_ALERT_PHRASES)
+
+
+def _is_hiring_sender(domain: str) -> bool:
+    return _host_matches(domain, _HIRING_SENDER_DOMAINS)
+
+
+def _is_ats_name(name: str) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    return compact in _ATS_NAME_KEYS
+
+
+def _employer_display_name(email: EmailMessage) -> str | None:
+    """A noreply mailbox can name the employer. A person's mailbox cannot."""
+    display = _display_company(email.from_addr)
+    if not display:
+        return None
+    if not _looks_like_person(display):
+        return display
+    _name, addr = split_address(email.from_addr)
+    local = addr.split("@", 1)[0].lower() if "@" in addr else ""
+    if not local or "noreply" in local or "no-reply" in local:
+        return display
+    return None
+
+
+def _employer_not_ats(
+    *candidates: str | None,
+    user_name: str = "",
+    owner_email: str = "",
+) -> str | None:
+    for candidate in candidates:
+        if not candidate:
+            continue
+        cleaned = sanitize_company(candidate, "", user_name=user_name, owner_email=owner_email)
+        if cleaned and not _is_ats_name(cleaned) and not _looks_like_board(cleaned):
+            return cleaned
+    return None
+
+
 def _is_ats(domain: str) -> bool:
     registered = registrable_domain(domain)
     return any(registered == item or domain == item or domain.endswith("." + item) for item in _ATS_DOMAINS)
@@ -1038,6 +1141,8 @@ def _is_ats(domain: str) -> bool:
 
 def _promo_sender(email: EmailMessage) -> bool:
     domain = sender_domain(email.from_addr)
+    if _is_hiring_sender(domain) or _is_ats(domain):
+        return False
     labels = [label for label in domain.split(".") if label]
     if len(labels) >= 3 and labels[0] in _PROMO_SUBDOMAIN_LABELS:
         return True
@@ -1083,6 +1188,55 @@ def _employer_from_text(subject: str, body: str) -> str | None:
 
 _JUNK_COMPANY_NAMES = {"hiring team", "this time", "the team", "recruiting team"}
 
+# Product names that are an ATS, not the employer. BambooHR and ApplyToJob
+# showed up as duplicate rows next to the real company.
+_ATS_NAME_KEYS = frozenset(
+    {
+        "applytojob",
+        "bamboohr",
+        "jazzhr",
+        "greenhouse",
+        "mygreenhouse",
+        "myworkday",
+        "icims",
+        "jobvite",
+        "taleo",
+        "smartrecruiters",
+        "workable",
+        "paylocity",
+        "careerplug",
+        "ultipro",
+        "successfactors",
+    }
+)
+
+_JOB_BOARDS = frozenset({"Indeed", "ZipRecruiter", "Craigslist", "LinkedIn"})
+
+_HIRING_CONTEXT = (
+    "interview",
+    "assessment",
+    "application received",
+    "candidate",
+)
+
+_JOB_ALERT_PHRASES = (
+    "jobs you may like",
+    "job alert",
+    "jobs for you",
+    "new jobs",
+    "jobs match",
+    "recommended job",
+)
+
+_APPLICATION_OR_INVITATION = _HIRING_CONTEXT + (
+    "your application",
+    "application for",
+    "invitation",
+    "invited",
+    "invite you",
+    "applied",
+)
+
 
 def _polish_company(text: str) -> str:
     if not text:
@@ -1093,7 +1247,14 @@ def _polish_company(text: str) -> str:
     text = re.sub(r"(?i)\s+workday$", "", text).strip()
     text = re.sub(r"(?i)^hris\s+", "", text).strip()
     text = re.sub(r"(?i)^(.+?)\.com\s+recruiting$", r"\1", text).strip()
-    if text.lower() in _JUNK_COMPANY_NAMES or _looks_like_comma_name(text):
+    text = re.sub(r"(?i)\s+recruiting$", "", text).strip()
+    team = re.match(
+        r"(?i)^(?:the\s+)?(.+?)\s+(?:recruitment|recruiting|talent acquisition)\s+team$",
+        text,
+    )
+    if team:
+        text = team.group(1).strip()
+    if text.lower() in _JUNK_COMPANY_NAMES or _looks_like_comma_name(text) or _is_ats_name(text):
         return ""
     return text
 

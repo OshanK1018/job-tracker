@@ -185,6 +185,9 @@ def _retry_unlabeled(gmail, store: Store, consider, owner_email: str, denylist: 
             refetch.append(email.id)
             continue
         decision = route_email(email, owner_email)
+        if decision.action == "skip":
+            _save_skip(store, email, decision.skip_reason or "rules")
+            continue
         if decision.action == "llm":
             consider(email, True)
     if refetch and hasattr(gmail, "get_messages"):
@@ -244,6 +247,7 @@ def _classify_one(
         return
     decision = route_email(email, owner_email)
     if decision.action == "skip":
+        _save_skip(store, email, decision.skip_reason or "rules")
         stats.excluded += 1
         return
     result = classify_email(email, store=store, llm=llm, owner_email=owner_email)
@@ -346,11 +350,13 @@ def build_sheet_update(
             continue
         decision = route_email(email, owner_email)
         if decision.action == "skip":
+            _save_skip(store, email, decision.skip_reason or "rules")
             stats.excluded += 1
             continue
         from job_tracker.quality import pre_claude_skip
 
         if pre_claude_skip(email, parse_deny_domains("")):
+            _save_skip(store, email, "denylist")
             stats.excluded += 1
             continue
         result = classify_email(email, store=store, llm=llm, owner_email=owner_email)
