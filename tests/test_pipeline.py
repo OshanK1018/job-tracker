@@ -110,8 +110,8 @@ def test_batch_keeps_notes_skips_alerts_and_marks_a_friendly_rejection(tmp_path)
         today=TODAY,
     )
     assert stats.excluded == 1
-    assert stats.classified_rules == 1
-    assert stats.classified_llm == 1
+    assert stats.classified_rules == 2
+    assert stats.classified_llm == 0
     body = {row[0]: row for row in rows[1:]}
     assert body["Northwind Labs"][9] == "referred by a classmate"
     assert body["Northwind Labs"][5] == "applied"

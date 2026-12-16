@@ -108,9 +108,10 @@ uv run job-tracker rebuild-sheet --replace
 uv run job-tracker spend
 uv run job-tracker daily
 uv run job-tracker classify-ambiguous
+uv run job-tracker classify-ambiguous --rules-only
 ```
 
-`rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role. Without `--replace` it also keeps sheet rows that do not match a cached application. `--replace` drops those rows unless Notes is filled in or the optional Manual column is `yes`. A note on a blank-role row is attached to the most recent role at that company. `--dry-run` prints row counts, statuses, follow-ups due, and drop reasons, and it does not write the sheet. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend. It calls Claude only with `--yes`, and it stops early if a budget cap would be exceeded. `spend` prints recorded token totals by day and command.
+`rebuild-sheet` rewrites the Applications tab from `data/job_tracker.sqlite` and does not call Claude. It keeps Notes by matching company and role. Without `--replace` it also keeps sheet rows that do not match a cached application. `--replace` drops those rows unless Notes is filled in or the optional Manual column is `yes`. A note on a blank-role row is attached to the most recent role at that company. `--dry-run` prints row counts, statuses, follow-ups due, and drop reasons, and it does not write the sheet. `classify-ambiguous` prints how many cached messages are still undecided and the estimated spend for the configured model. It calls Claude only with `--yes`, and it stops early if a budget cap would be exceeded. `--rules-only` labels that queue from local rules and does not call Claude. A message the rules cannot decide is left out of the sheet. `spend` prints recorded token totals by day and command.
 
 Set `USER_NAME` to your own name so it is never stored as a company. The address comes from `OWNER_EMAIL`, or from the Gmail profile when a live rebuild has no `OWNER_EMAIL`. Neither value is hardcoded. Sent mail is kept as an application when the employer is in the recipient, the subject, or the body (`Application for Installer at Bright Sign`). A personal webmail recipient with no employer in the text is skipped. A reply on a thread that is already tracked only moves the last-update date.
 
@@ -167,7 +168,7 @@ Confident local templates, when the body does not contradict them:
 - Indeed: `Indeed Application: {Role}`.
 - CareerPlug confirmations.
 - Your own sent mail: `{Role} application — {Name}`, or `Application for {Role} at {Company}`. The name is you, not the company. A cached employer or a name in the subject or body wins over the To line. The recipient domain is a last resort. A reply on a thread that is already tracked only updates the last activity.
-- Workday: the company is often only the From local part, such as `acme@myworkday.com`. Status still comes from the model.
+- Workday and Greenhouse: a clear body status (received, rejected, interview, or unfinished) is decided by the rules. If the body does not say, the message still goes to Claude. The company is often only the From local part, such as `acme@myworkday.com`.
 
 Rows with no role are kept separate per Gmail thread so two Greenhouse applications at the same company are not collapsed. A later message on that thread that names the role updates the row. `Northwind Labs, Inc.` and `Northwind Labs` are the same company.
 

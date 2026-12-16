@@ -34,11 +34,13 @@ def merge_applications(
     """One row per company and role. The latest email decides the status.
 
     Role-less mail shares one row per company. That row joins the company's
-    only role when there is no second role to conflict with. Similar titles
-    at the same company are one row. A rejection after an interview stays
-    rejected because the later message wins. An Unknown (Board) row joins a
-    named employer only for an exact role, or one strong match, and that join
-    does not turn a rejection or interview back into applied.
+    only role when there is no second role to conflict with. A role-less
+    message on the same thread joins that role even when the company has
+    another role. Similar titles at the same company are one row. A later
+    rejection wins. Interview wins over applied and needs_action on the same
+    application. An Unknown (Board) row joins a named employer only for an
+    exact role, or one strong match, and that join does not turn a rejection
+    or interview back into applied.
     """
     ordered = sorted(items, key=lambda pair: (pair[0].date, pair[0].id))
     apps: dict[str, Application] = {}
@@ -120,12 +122,15 @@ def _apply_message(
     ):
         app.date_applied = day
     if app.last_update_ts is None or email.date >= app.last_update_ts:
+        previous = app.status if app.last_update_ts is not None else None
         app.last_update_ts = email.date
         app.last_update = day
         if not classification.activity_only:
-            app.status = classification.status
+            app.status = _keep_interview(previous, classification.status)
             app.gmail_link = email.gmail_link
             app.thread_id = email.thread_id
+    elif not classification.activity_only:
+        app.status = _keep_interview(classification.status, app.status)
     if email.thread_id and email.thread_id not in app.thread_ids:
         app.thread_ids.append(email.thread_id)
     if classification.source and app.source in {"", "Email"}:
@@ -141,6 +146,20 @@ def _apply_message(
 
 # Senior and Junior are different jobs. Only a trailing level marker is a strong match.
 _ROLE_LEVEL_WORDS = frozenset({"i", "ii", "iii", "iv", "level"})
+
+
+def _keep_interview(earlier: Status | None, later: Status) -> Status:
+    """The later status wins, except interview beats applied and needs_action.
+
+    A later rejection still wins. The first message has no earlier status.
+    """
+    if earlier is None:
+        return later
+    if later == Status.REJECTED:
+        return later
+    if earlier == Status.INTERVIEW and later in {Status.APPLIED, Status.NEEDS_ACTION}:
+        return Status.INTERVIEW
+    return later
 
 
 def _is_unknown_board(company: str) -> bool:
@@ -261,6 +280,12 @@ def _consolidate_company(group: list[Application]) -> list[Application]:
     blank = _merge_cluster(blank_apps) if blank_apps else None
     if blank and len(merged_roles) == 1:
         return [_merge_cluster([merged_roles[0], blank])]
+    if blank and merged_roles:
+        for role_app in merged_roles:
+            if set(blank.thread_ids) & set(role_app.thread_ids):
+                _absorb(role_app, blank)
+                blank = None
+                break
     if blank and not merged_roles:
         return [blank]
     if blank:
@@ -289,11 +314,14 @@ def _absorb(target: Application, extra: Application) -> None:
     if extra.last_update_ts and (
         target.last_update_ts is None or extra.last_update_ts > target.last_update_ts
     ):
+        previous = target.status if target.last_update_ts is not None else None
         target.last_update_ts = extra.last_update_ts
         target.last_update = extra.last_update
-        target.status = extra.status
+        target.status = _keep_interview(previous, extra.status)
         target.gmail_link = extra.gmail_link
         target.thread_id = extra.thread_id
+    elif extra.last_update_ts and target.last_update_ts is not None:
+        target.status = _keep_interview(extra.status, target.status)
     if not target.role and extra.role:
         target.role = extra.role
     if not target.contact_email and extra.contact_email:

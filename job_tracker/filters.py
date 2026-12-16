@@ -44,11 +44,138 @@ def build_search_query(since: date) -> str:
     return f"after:{start.strftime('%Y/%m/%d')} ({terms}) -from:jobalerts-noreply@linkedin.com"
 
 
+def noise_reason(email: EmailMessage) -> str:
+    """Suggestions, welcomes, digests, and verification mail are not applications.
+
+    A confirmation, a request to finish an application, or "wants your application"
+    is not noise.
+    """
+    subject = (email.subject or "").lower()
+    domain = sender_domain(email.from_addr)
+    blob = f"{subject}\n{(email.body or '')[:2500]}".lower()
+    if _confirmed_application(blob):
+        return ""
+    if "wants your application" in blob or "finish your application" in blob:
+        return ""
+    if "complete your application" in blob or "complete the application" in blob:
+        return ""
+
+    if domain.endswith("ziprecruiter.com") and any(
+        phrase in blob
+        for phrase in (
+            "opening for you",
+            "jobs recommended for you",
+            "still interested in these jobs",
+        )
+    ):
+        return "ZipRecruiter suggestion"
+
+    indeed_match = "could be a great match" in blob and "submit a quick application" in blob
+    if domain.endswith("indeed.com") and indeed_match:
+        return "Indeed suggestion"
+
+    if domain.endswith("linkedin.com") and any(
+        phrase in blob
+        for phrase in (
+            "saved job",
+            "jobs you saved",
+            "salary insights",
+            "post digest",
+            "daily digest",
+            "weekly digest",
+        )
+    ):
+        return "LinkedIn digest or saved-job reminder"
+
+    if any(
+        phrase in blob
+        for phrase in (
+            "came across your profile",
+            "encourage you to apply",
+            "inviting you to apply",
+            "would you be interested in applying",
+            "are you interested in applying",
+        )
+    ):
+        return "Recruiter outreach"
+
+    if any(
+        phrase in blob
+        for phrase in (
+            "career fair",
+            "here's what's next",
+            "here’s what’s next",
+            "salary insights",
+            "welcome to indeed",
+            "welcome to ziprecruiter",
+            "welcome to linkedin",
+            "welcome to handshake",
+            "welcome to the board",
+        )
+    ):
+        return "Welcome, digest, or onboarding"
+
+    if "tutorial" in blob and "assessment" in blob:
+        return "Tutorial or test assessment"
+    if "practice assessment" in blob or "test assessment" in blob:
+        return "Tutorial or test assessment"
+
+    if any(
+        phrase in blob
+        for phrase in (
+            "equal employment opportunity",
+            "eeo questionnaire",
+            "voluntary self-identification",
+            "self identification survey",
+            "please complete this survey",
+            "experience survey",
+        )
+    ):
+        return "Survey or EEO follow-up"
+
+    if domain.endswith("myworkday.com") and any(
+        phrase in blob
+        for phrase in (
+            "verification code",
+            "verify your account",
+            "verify your email",
+        )
+    ):
+        return "Workday verification"
+
+    if "federal student aid" in blob or "student aid report" in blob:
+        return "Student aid mail"
+
+    return ""
+
+
+def _confirmed_application(text: str) -> bool:
+    return any(
+        phrase in text
+        for phrase in (
+            "application is complete",
+            "application was sent",
+            "application has been sent",
+            "application sent to",
+            "received your application",
+            "we received your application",
+            "application was submitted",
+            "successfully submitted",
+            "submitted successfully",
+            "thank you for applying",
+            "thanks for applying",
+        )
+    )
+
+
 def exclusion_reason(email: EmailMessage) -> tuple[bool, str]:
     subject = email.subject.lower()
     domain = sender_domain(email.from_addr)
     _name, addr = split_address(email.from_addr)
     addr = addr.lower()
+    noise = noise_reason(email)
+    if noise:
+        return True, noise
 
     if addr == "jobalerts-noreply@linkedin.com" or "jobalerts-noreply@" in email.from_addr.lower():
         return True, "LinkedIn job alert sender"

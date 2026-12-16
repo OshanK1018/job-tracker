@@ -14,6 +14,17 @@ from job_tracker.store import Store
 from helpers import message
 
 
+def _ambiguous(message_id: str):
+    """Job mail with no phrase the rules can decide. It still has to go to the model."""
+    return message(
+        id=message_id,
+        thread_id="t-" + message_id,
+        from_addr="Riley Example <recruiting@kindling.example>",
+        subject="Update on your application",
+        body="Thank you for your interest in Kindling Health. We are still reviewing materials.",
+    )
+
+
 def _greenhouse(message_id: str):
     return message(
         id=message_id,
@@ -73,12 +84,12 @@ class _Sheets:
 
 def test_fallback_is_counted_separately_and_not_cached(tmp_path):
     store = Store(tmp_path / "cache.sqlite")
-    email = _greenhouse("m1")
+    email = _ambiguous("m1")
     llm = AnthropicClassifier(_text_only_client(), "claude-sonnet-5-5")
     result = classify_email(email, store=store, llm=llm)
     assert result is not None
     assert result.method == "fallback"
-    assert result.status == Status.REJECTED
+    assert result.is_application is False
     assert store.get_classification("m1", LOGIC_VERSION) is None
 
     _rows, stats = build_sheet_update(
@@ -91,7 +102,21 @@ def test_fallback_is_counted_separately_and_not_cached(tmp_path):
     assert stats.classified_fallback == 1
     assert stats.classified_llm == 0
     assert stats.classified_rules == 0
+    assert stats.applications == 0
     assert store.get_classification("m1", LOGIC_VERSION) is None
+    store.close()
+
+
+def test_a_clear_greenhouse_rejection_is_rules_and_does_not_call_the_model(tmp_path):
+    store = Store(tmp_path / "cache.sqlite")
+    email = _greenhouse("m1")
+    llm = AnthropicClassifier(_text_only_client(), "claude-sonnet-5-5")
+    result = classify_email(email, store=store, llm=llm)
+    assert result is not None
+    assert result.method == "rules"
+    assert result.status == Status.REJECTED
+    assert result.company == "Cedar & Pine"
+    assert store.get_classification("m1", LOGIC_VERSION) is not None
     store.close()
 
 
@@ -117,7 +142,7 @@ def test_next_run_retries_claude_after_a_fallback(tmp_path):
         Anthropic(api_key="test-key", http_client=httpx2.Client(transport=httpx2.MockTransport(handler))),
         "claude-sonnet-5-5",
     )
-    email = _greenhouse("m1")
+    email = _ambiguous("m1")
     classify_email(email, store=store, llm=llm)
     classify_email(email, store=store, llm=llm)
     assert calls["n"] == 4
@@ -126,7 +151,7 @@ def test_next_run_retries_claude_after_a_fallback(tmp_path):
 
 def test_three_consecutive_fallbacks_stop_the_run_and_keep_the_sheet(tmp_path):
     store = Store(tmp_path / "cache.sqlite")
-    emails = [_greenhouse("m1"), _greenhouse("m2"), _greenhouse("m3")]
+    emails = [_ambiguous("m1"), _ambiguous("m2"), _ambiguous("m3")]
     sheets = _Sheets()
     try:
         run_backfill(
@@ -145,7 +170,7 @@ def test_three_consecutive_fallbacks_stop_the_run_and_keep_the_sheet(tmp_path):
     assert "3 emails in a row" in text
     assert "not cached" in text
     assert sheets.writes == 1
-    assert any(row and row[0] == "Cedar & Pine" for row in sheets.rows)
+    assert not any(row and row[0] == "Kindling Health" for row in sheets.rows)
     for email in emails:
         assert store.get_classification(email.id, LOGIC_VERSION) is None
     assert store.get_meta("last_sync") is None
@@ -154,7 +179,7 @@ def test_three_consecutive_fallbacks_stop_the_run_and_keep_the_sheet(tmp_path):
 
 def test_a_real_rules_label_resets_the_fallback_streak(tmp_path):
     store = Store(tmp_path / "cache.sqlite")
-    fallbacks = [_greenhouse("m1"), _greenhouse("m2")]
+    fallbacks = [_ambiguous("m1"), _ambiguous("m2")]
     rules_mail = message(
         id="rules",
         thread_id="t-rules",
@@ -162,7 +187,7 @@ def test_a_real_rules_label_resets_the_fallback_streak(tmp_path):
         subject='Your "Web Developer" application is complete',
         body="Your application at Northwind Labs! is on its way.",
     )
-    later = [_greenhouse("m3"), _greenhouse("m4")]
+    later = [_ambiguous("m3"), _ambiguous("m4")]
     sheets = _Sheets()
     stats = run_backfill(
         Settings(fallback_abort_after=3),

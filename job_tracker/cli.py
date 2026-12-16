@@ -3,6 +3,7 @@ from datetime import date
 
 import typer
 
+from job_tracker.budget import rates_for_model
 from job_tracker.config import Settings
 from job_tracker.errors import JobTrackerError
 from job_tracker.followups import FollowupResult
@@ -89,9 +90,14 @@ def classify_ambiguous(
         "--yes",
         help="Spend Claude calls. Without this, only print the estimate.",
     ),
+    rules_only: bool = typer.Option(
+        False,
+        "--rules-only",
+        help="Decide with local rules. Do not call Claude. Uncertain messages stay out of the sheet.",
+    ),
 ) -> None:
     """Estimate, and optionally run, Claude calls for mail the filters could not decide."""
-    _guard(lambda: _classify_ambiguous(yes))
+    _guard(lambda: _classify_ambiguous(yes, rules_only))
 
 
 def _rebuild(since: str, dry_run: bool, replace: bool) -> None:
@@ -112,7 +118,7 @@ def _rebuild(since: str, dry_run: bool, replace: bool) -> None:
         typer.echo("Dry run: the sheet was not written.")
 
 
-def _classify_ambiguous(yes: bool) -> None:
+def _classify_ambiguous(yes: bool, rules_only: bool = False) -> None:
     settings = Settings.from_env()
     store = open_store(settings)
     try:
@@ -123,14 +129,29 @@ def _classify_ambiguous(yes: bool) -> None:
         )
     finally:
         store.close()
-    input_tokens, output_tokens, usd = estimate_ambiguous_spend(len(pending))
+    input_rate, output_rate = rates_for_model(
+        settings.anthropic_model,
+        settings.anthropic_input_usd_per_mtok,
+        settings.anthropic_output_usd_per_mtok,
+    )
+    input_tokens, output_tokens, usd = estimate_ambiguous_spend(
+        len(pending),
+        model=settings.anthropic_model,
+        input_rate=input_rate,
+        output_rate=output_rate,
+    )
     typer.echo(
-        f"Ambiguous messages: {len(pending)}. Estimated Claude calls: {len(pending)}. "
+        f"Ambiguous messages: {len(pending)}. Model: {settings.anthropic_model}. "
+        f"Estimated Claude calls: {len(pending)}. "
         f"Estimated input tokens {input_tokens}. Estimated output tokens {output_tokens}. "
         f"Estimated spend ${usd:.4f}."
     )
+    if rules_only:
+        _print_stats(run_classify_ambiguous(settings, yes=False, rules_only=True))
+        typer.echo("Rules only: Claude was not called.")
+        return
     if not yes:
-        typer.echo("No Claude calls were made. Re-run with --yes to classify them.")
+        typer.echo("No Claude calls were made. Re-run with --yes to classify them, or --rules-only.")
         return
     _print_stats(run_classify_ambiguous(settings, yes=True))
 
@@ -251,10 +272,12 @@ def _print_stats(stats: SyncStats) -> None:
         f"Input tokens {stats.input_tokens}. Output tokens {stats.output_tokens}. "
         f"Estimated spend ${stats.estimated_usd():.4f}."
     )
+    if stats.claude_unavailable:
+        typer.echo(stats.claude_unavailable, err=True)
     if stats.budget_stopped:
         typer.echo(
-            "Warning: Claude budget cap reached. Unlabeled messages stay queued "
-            "for the next sync. Rule guesses were not written to the sheet.",
+            "Warning: Claude budget cap reached. Unlabeled messages the rules could not decide "
+            "stay queued for the next sync. Uncertain guesses were not written to the sheet.",
             err=True,
         )
 
