@@ -487,9 +487,11 @@ def _recipient_for_draft(
             owner_email,
             relay_domains,
         )
-    if not contact:
-        contact = found
-    return _usable_address(contact, owner_email, split_address, relay), rfc_id
+    # A stored noreply or relay address must not hide a real address in the thread.
+    usable = _usable_address(contact, owner_email, split_address, relay)
+    if not usable:
+        usable = _usable_address(found, owner_email, split_address, relay)
+    return usable, rfc_id
 
 
 def _followup_row(

@@ -1,13 +1,19 @@
 # Daily unattended run. GitHub cron is UTC and does not follow DST.
 # 13:00 UTC is 8:00 America/New_York during standard time and 9:00 during EDT.
 #
-# The job is skipped when any required secret is missing. An auth failure
-# exits non-zero.
+# The job is skipped when any of these secrets is missing:
+# ANTHROPIC_API_KEY, GOOGLE_TOKEN_JSON, GOOGLE_CREDENTIALS_JSON,
+# SHEET_ID, OWNER_EMAIL, USER_NAME. DB_ENCRYPTION_KEY is also required
+# to cache the database; without it the job runs and does not cache.
+# `job-tracker daily` prints counts only. An auth failure exits non-zero.
 #
 # The database cache is NOT private. pull_request workflows from forks can
 # restore default-branch Actions caches. This file therefore:
 # - stores no message bodies (STORE_BODIES=false)
-# - encrypts the sqlite file with openssl AES-256-CBC and DB_ENCRYPTION_KEY
+# - encrypts the sqlite file with openssl AES-256-CBC -pbkdf2 -iter 600000
+#   and DB_ENCRYPTION_KEY. An older cache (different -iter) fails with
+#   "bad decrypt"; delete that job-tracker-private-db- entry. Nothing
+#   on the sheet is corrupted.
 # - does not cache at all when that secret is missing
 # - uses the key prefix job-tracker-private-db-, which ci.yml never restores
 # - keeps a single rolling cache entry and deletes older ones
