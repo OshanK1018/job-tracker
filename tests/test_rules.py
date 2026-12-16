@@ -66,7 +66,9 @@ def test_ziprecruiter_confirmation_with_rejection_body_goes_to_the_model():
             ),
         )
     )
-    assert decision.action == "llm"
+    assert decision.action == "rules"
+    assert decision.classification is not None
+    assert decision.classification.status == Status.REJECTED
     assert decision.hints.company == "Northwind Labs"
     assert decision.hints.role == "Web Developer"
     assert decision.hints.body_status == Status.REJECTED
@@ -101,7 +103,9 @@ def test_workable_interview_language_is_not_forced_to_applied():
             body="Thanks for applying to Lumen Forge. We would like to schedule a phone screen.",
         )
     )
-    assert decision.action == "llm"
+    assert decision.action == "rules"
+    assert decision.classification is not None
+    assert decision.classification.status == Status.INTERVIEW
     assert decision.hints.body_status == Status.INTERVIEW
 
 
@@ -207,7 +211,7 @@ def test_sent_subject_from_someone_else_is_not_treated_as_owner_mail():
     assert decision.hints.company != "Alex Example"
 
 
-def test_workday_company_comes_from_the_from_local_part_and_status_uses_the_model():
+def test_workday_company_comes_from_the_from_local_part_and_a_clear_body_is_rules():
     decision = route_email(
         message(
             from_addr="acme@myworkday.com",
@@ -215,10 +219,12 @@ def test_workday_company_comes_from_the_from_local_part_and_status_uses_the_mode
             body="Thank you for applying. We will not be moving forward.",
         )
     )
-    assert decision.action == "llm"
+    assert decision.action == "rules"
+    assert decision.classification is not None
+    assert decision.classification.status == Status.REJECTED
+    assert decision.classification.company == "Acme"
     assert decision.hints.company == "Acme"
     assert decision.hints.source == "Workday"
-    assert decision.hints.requires_llm is True
     assert decision.hints.body_status == Status.REJECTED
 
 
@@ -261,12 +267,14 @@ def test_workday_multiword_local_part():
         ),
     ],
 )
-def test_friendly_subjects_with_rejection_bodies_go_to_the_model(from_addr, subject, body, company):
+def test_friendly_subjects_with_clear_rejection_bodies_use_rules(from_addr, subject, body, company):
     email = message(from_addr=from_addr, subject=subject, body=body)
     assert detect_body_status(body)[0] == Status.REJECTED
     decision = route_email(email)
-    assert decision.action == "llm"
-    assert decision.hints.company == company
+    assert decision.action == "rules"
+    assert decision.classification is not None
+    assert decision.classification.status == Status.REJECTED
+    assert decision.classification.company == company
 
 
 def test_greenhouse_acknowledgement_without_a_decision_still_uses_the_model():

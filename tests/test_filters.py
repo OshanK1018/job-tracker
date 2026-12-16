@@ -1,6 +1,7 @@
 from datetime import date
 
 from job_tracker.filters import build_search_query, is_excluded
+from job_tracker.models import Status
 from job_tracker.rules import route_email
 
 from helpers import message
@@ -60,7 +61,10 @@ def test_dice_promo_is_excluded_and_application_mail_is_not():
     )
     assert is_excluded(promo)
     assert not is_excluded(application)
-    assert route_email(application).action == "llm"
+    decision = route_email(application)
+    assert decision.action == "rules"
+    assert decision.classification is not None
+    assert decision.classification.status == Status.APPLIED
 
 
 def test_handshake_match_and_profile_mail_is_excluded():

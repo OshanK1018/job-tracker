@@ -47,6 +47,8 @@ DEFAULT_DENY_DOMAINS = (
     "glassdoor.com",
     "haystackapp.com",
     "public.govdelivery.com",
+    "reddit.com",
+    "studentaid.gov",
 )
 
 # Hosts that are promos even when the parent domain is an ATS or a board.
@@ -117,6 +119,9 @@ _ATS_DOMAINS = (
     "ultipro.com",
     "ukg.com",
     "joinhandshake.com",
+    "breezy.hr",
+    "breezyhr.com",
+    "directdental.com",
 )
 
 _BOARD_NAMES = {
@@ -143,6 +148,9 @@ _BOARD_NAMES = {
     "ultipro.com": "UKG",
     "ukg.com": "UKG",
     "joinhandshake.com": "Handshake",
+    "breezy.hr": "Breezy HR",
+    "breezyhr.com": "Breezy HR",
+    "directdental.com": "DirectDental",
 }
 
 _STRONG_APPLICATION = (
@@ -210,6 +218,10 @@ _NOT_AN_EMPLOYER = {
     "myworkday",
     "workday",
     "greenhouse",
+    "breezy hr",
+    "breezy",
+    "directdental",
+    "direct dental",
 }
 
 # Recruiting relays. The employer is the display name or the cached label, not the domain.
@@ -278,6 +290,13 @@ _SMASH_WORDS = (
     "university",
     "valley",
     "west",
+    "aston",
+    "carter",
+    "jennifer",
+    "temps",
+    "rent",
+    "quest",
+    "nyc",
     "ny",
     "nj",
     "ca",
@@ -286,7 +305,7 @@ _SMASH_WORDS = (
 )
 _SMASH_BY_LENGTH = tuple(sorted(set(_SMASH_WORDS), key=len, reverse=True))
 _SMASH_SMALL = {"of", "and", "the", "for"}
-_SMASH_UPPER = {"ny", "nj", "ca", "tx", "fl"}
+_SMASH_UPPER = {"ny", "nj", "ca", "tx", "fl", "nyc"}
 
 _CORP_WORDS = {
     "inc",
@@ -414,6 +433,11 @@ def pre_claude_skip(email: EmailMessage, denylist: set[str]) -> str:
     domain. match.indeed.com is dropped only when it is a job alert with no
     application or invitation context.
     """
+    from job_tracker.filters import noise_reason
+
+    noise = noise_reason(email)
+    if noise:
+        return noise
     domain = sender_domain(email.from_addr)
     text = f"{email.subject}\n{email.body}".lower()
     # sfcustomeremail.com is Salesforce marketing. Keep it only when the
@@ -550,18 +574,30 @@ def extract_sent_employer(
 ) -> tuple[str | None, str | None]:
     """Employer and role for one sent message.
 
-    A real cached label or a name written in the subject or body wins over the
-    To line. The recipient domain is only used when nothing else names an employer.
+    The subject, a Company line, or the recipient wins. A company that only
+    appears in cover-letter prose (Starbucks, a school) does not.
     """
     subject = email.subject or ""
     body = email.body or ""
     text_company, text_role = _employer_in_application_text(subject, body)
     cached = _real_employer(classification.company, email, user_name=user_name, owner_email=owner_email)
     written = _real_employer(text_company, email, user_name=user_name, owner_email=owner_email)
-    company = cached or written
-    if not company and not _message_board(email):
-        company = _recipient_company(email.to_addr)
-        company = _real_employer(company, email, user_name=user_name, owner_email=owner_email)
+    recipient = None
+    if not _message_board(email):
+        recipient = _real_employer(
+            _recipient_company(email.to_addr),
+            email,
+            user_name=user_name,
+            owner_email=owner_email,
+        )
+    if written:
+        company = written
+    elif recipient and _only_in_cover_letter(cached, body, written):
+        company = recipient
+    elif cached and not _only_in_cover_letter(cached, body, written):
+        company = cached
+    else:
+        company = recipient
     role = _sent_role(
         text_role or _role_from_sent_subject(subject) or classification.role,
         email,
@@ -571,15 +607,38 @@ def extract_sent_employer(
     return company, role
 
 
+def _only_in_cover_letter(name: str | None, body: str, explicit: str | None) -> bool:
+    """True when the name shows up in the prose and was not stated as the employer."""
+    if not name or not body:
+        return False
+    if explicit and name.lower() == explicit.lower():
+        return False
+    return name.lower() in body.lower()
+
+
+def _line_is_application_statement(line: str) -> re.Match[str] | None:
+    match = _SENT_ROLE_AT.search(line)
+    if not match:
+        return None
+    # A cover-letter paragraph mentions other employers. A real statement is the line.
+    if len(line.strip()) - len(match.group(0)) > 24:
+        return None
+    return match
+
+
 def _employer_in_application_text(subject: str, body: str) -> tuple[str | None, str | None]:
-    text = f"{subject}\n{body}"
-    match = _SENT_ROLE_AT.search(text)
-    if match:
-        role = clean_capture(match.group(1))
-        company = clean_capture(match.group(2))
-        if company:
-            return company, role
-    line = re.search(r"(?im)^company:\s*(.+)$", body)
+    lines = [subject]
+    for raw in (body or "").splitlines():
+        if len(raw) <= 180:
+            lines.append(raw)
+    for line in lines:
+        match = _line_is_application_statement(line)
+        if match:
+            role = clean_capture(match.group(1))
+            company = clean_capture(match.group(2))
+            if company:
+                return company, role
+    line = re.search(r"(?im)^company:\s*(.+)$", body or "")
     if line:
         company = clean_capture(line.group(1))
         if company and company.lower() not in {"the employer", "the company", "the team"}:
@@ -784,6 +843,81 @@ class _TrackedThread:
         self.earliest_id = earliest_id
 
 
+def _prefer_rules(email: EmailMessage, result: Classification, owner_email: str) -> Classification | None:
+    """Replace a frozen ambiguous label when the rules can now decide.
+
+    A confident rules label stays. Noise mail is dropped. A model label with
+    is_application true stays unless the message is noise.
+    """
+    from job_tracker.filters import noise_reason
+    from job_tracker.rules import route_email
+
+    if noise_reason(email):
+        return None
+    if result.is_application is True or (result.method == "rules" and result.confidence >= 0.8):
+        return result
+    decision = route_email(email, owner_email)
+    if decision.action == "skip":
+        return None
+    if decision.action == "rules" and decision.classification is not None:
+        return decision.classification
+    return result
+
+
+def _still_uncertain(email: EmailMessage, result: Classification) -> bool:
+    """True for a leftover model label the rules still cannot decide."""
+    if result.is_application is True or result.activity_only:
+        return False
+    if result.method == "rules" and result.confidence >= 0.8:
+        return False
+    if result.is_application is False:
+        return True
+    status, _reason = detect_body_status(email.body)
+    if status is not None:
+        return False
+    return result.is_application is None
+
+
+def _inherit_thread_replies(
+    items: list[tuple[EmailMessage, Classification]],
+) -> list[tuple[EmailMessage, Classification]]:
+    """A reply keeps the company and role already established on its thread."""
+    grouped: dict[str, list[tuple[EmailMessage, Classification]]] = {}
+    for email, result in items:
+        if email.thread_id:
+            grouped.setdefault(email.thread_id, []).append((email, result))
+    replaced: dict[str, Classification] = {}
+    for group in grouped.values():
+        ordered = sorted(group, key=lambda pair: (pair[0].date, pair[0].id))
+        anchor_email = None
+        anchor = None
+        for email, result in ordered:
+            if _REPLY_SUBJECT.match(email.subject or ""):
+                continue
+            if result.company and result.is_application is not False:
+                anchor_email = email
+                anchor = result
+                break
+        if anchor is None or anchor_email is None:
+            continue
+        for email, result in ordered:
+            if email.id == anchor_email.id:
+                continue
+            if not _REPLY_SUBJECT.match(email.subject or "") and not result.activity_only:
+                continue
+            replaced[email.id] = result.model_copy(
+                update={
+                    "company": anchor.company,
+                    "role": anchor.role or result.role,
+                    "source": anchor.source or result.source,
+                    "is_application": True,
+                }
+            )
+    if not replaced:
+        return items
+    return [(email, replaced.get(email.id, result)) for email, result in items]
+
+
 def select_applications(
     pairs,
     denylist: set[str],
@@ -807,6 +941,10 @@ def select_applications(
             drop("no_classification")
             continue
         if result.is_application is False:
+            drop("not_job_related")
+            continue
+        result = _prefer_rules(email, result, owner_email)
+        if result is None:
             drop("not_job_related")
             continue
         if _is_survey(email, result):
@@ -882,6 +1020,7 @@ def select_applications(
                             "role": tracked.role,
                             "source": tracked.source or result.source,
                             "activity_only": True,
+                            "is_application": True,
                         }
                     ),
                 )
@@ -909,11 +1048,19 @@ def select_applications(
                         "source": source,
                         "status": Status.APPLIED,
                         "activity_only": False,
+                        "is_application": True,
                     }
                 ),
             )
         )
-    return incoming, drops
+    incoming = _inherit_thread_replies(incoming)
+    kept: list[tuple[EmailMessage, Classification]] = []
+    for email, result in incoming:
+        if _still_uncertain(email, result):
+            drop("uncertain")
+            continue
+        kept.append((email, result))
+    return kept, drops
 
 
 def _clean_role(raw: str | None, company: str) -> str | None:
@@ -1016,12 +1163,22 @@ def resolve_company_and_source(
     personal_mailbox = (
         bool(local) and not generic_local and "noreply" not in local and "no-reply" not in local
     )
-    named_person = (
+    given = (sender_name or "").split()
+    single_given_name = (
         bool(company)
-        and _looks_like_person(company)
-        and (
-            _personal_webmail(email.from_addr)
-            or (company.lower() == (sender_name or "").lower() and personal_mailbox)
+        and _personal_webmail(email.from_addr)
+        and len(given) >= 1
+        and company.lower() == given[0].lower()
+        and re.fullmatch(r"[A-Za-z][A-Za-z'\-]+", company) is not None
+    )
+    same_as_sender = bool(company) and company.lower() == (sender_name or "").lower() and personal_mailbox
+    named_person = (
+        single_given_name
+        or same_as_sender
+        or (
+            bool(company)
+            and _looks_like_person(company)
+            and (_personal_webmail(email.from_addr) or same_as_sender)
         )
     )
     if named_person:
@@ -1029,6 +1186,8 @@ def resolve_company_and_source(
         fallback = fallback or _company_from_domain(sender_domain(email.from_addr))
         if fallback and not _looks_like_person(fallback):
             return fallback, raw_source or "Email"
+        if single_given_name:
+            return None, raw_source or "Email"
         return "Unknown", raw_source or "Email"
     if company and _is_staffing_brand(company, email.from_addr):
         display = _display_company(email.from_addr)
@@ -1041,6 +1200,9 @@ def resolve_company_and_source(
         display = _display_company(email.from_addr)
         if display and not _looks_like_person(display):
             return display, raw_source or "Email"
+    signature = _signature_company(email.body, sender_name)
+    if signature and not _looks_like_person(signature):
+        return signature, raw_source or "Email"
     return None, raw_source or "Email"
 
 
@@ -1070,18 +1232,19 @@ def _tidy_company(raw: str | None) -> str:
     text = text.replace("](", " ")
     text = text.replace("…", " ").replace("...", " ")
     # Keep a closing parenthesis. Stripping it turned "Nurse (RN)" into "Nurse (RN".
-    text = re.sub(r"\s+", " ", text).strip(" \t-–—:[]\"'")
+    text = re.sub(r"\s+", " ", text).strip(" \t-–—:[]\"'`“”‘’")
     return text
 
 
 def _company_is_junk(text: str) -> bool:
-    if len(text) < 2 or len(text) > 80:
+    # Real employer names can be long. A sentence is still junk.
+    if len(text) < 2 or len(text) > 160:
         return True
     lowered = text.lower()
     if "http" in lowered or "](" in text:
         return True
     words = text.split()
-    if len(words) > 6:
+    if len(words) > 12:
         return True
     if re.search(r"\b(i|we|my|live|checkout|select)\b", text, re.IGNORECASE) and len(words) > 3:
         return True
@@ -1189,10 +1352,10 @@ def _looks_like_board(company: str) -> bool:
 def _employer_from_text(subject: str, body: str) -> str | None:
     text = f"{subject}\n{body}"
     patterns = (
-        r"(?i)your application to\s+([^.\n]{2,80})",
-        r"(?i)your application for\s+.+?\s+at\s+([^.\n]{2,80})",
-        r"(?i)applied to\s+.+?\s+at\s+([^.\n]{2,80})",
-        r"(?i)\bat ([A-Z][^.\n]{1,80})",
+        r"(?i)your application to\s+([A-Z][^.\n]{1,120}?)(?=\s+(?:was|has|is|for)\b|[.]|$)",
+        r"(?i)your application for\s+.+?\s+at\s+([^.\n]{2,160})",
+        r"(?i)applied to\s+.+?\s+at\s+([^.\n]{2,160})",
+        r"(?i)\bat ([A-Z][^.\n]{1,160})",
     )
     for pattern in patterns:
         match = re.search(pattern, text)
@@ -1201,7 +1364,18 @@ def _employer_from_text(subject: str, body: str) -> str | None:
     return None
 
 
-_JUNK_COMPANY_NAMES = {"hiring team", "this time", "the team", "recruiting team"}
+_JUNK_COMPANY_NAMES = {
+    "hiring team",
+    "this time",
+    "the team",
+    "recruiting team",
+    "a great organization",
+    "great organization",
+    "an organization",
+    "temp jobs inbox",
+    "jobs inbox",
+    "careers inbox",
+}
 
 # Product names that are an ATS, not the employer. BambooHR and ApplyToJob
 # showed up as duplicate rows next to the real company.
@@ -1222,6 +1396,9 @@ _ATS_NAME_KEYS = frozenset(
         "careerplug",
         "ultipro",
         "successfactors",
+        "breezyhr",
+        "breezy",
+        "directdental",
     }
 )
 
@@ -1273,6 +1450,9 @@ def _has_application_or_interview(text: str) -> bool:
 def _polish_company(text: str) -> str:
     if not text:
         return ""
+    network = re.search(r"(?i)^join (?:the )?(.+?) talent network$", text.strip())
+    if network:
+        text = network.group(1).strip()
     text = strip_ats_suffix(text)
     text = re.sub(r"(?i)\s+using\s+.+\s+services$", "", text).strip()
     text = re.sub(r"(?i)\s+and our products$", "", text).strip()
