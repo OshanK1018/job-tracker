@@ -301,13 +301,19 @@ _SENT_ROLE_AT = re.compile(r"(?i)\b(?:application|applying)\s+for\s+(.+?)\s+at\s
 _REPLY_SUBJECT = re.compile(r"(?i)^\s*(re|fw|fwd)\s*:")
 
 
-def is_relay_domain(domain: str) -> bool:
-    """ATS, job board, and staffing hosts are not people to write back to."""
+# Recruiting products that relay mail. Extra hosts come from JOB_RELAY_DOMAINS.
+DEFAULT_RELAY_DOMAINS = ("clearcompany.com", "testedrecruits.com")
+
+
+def is_relay_domain(domain: str, extra: str = "") -> bool:
+    """ATS, job board, staffing, and recruiting hosts are not people to write back to."""
     host = (domain or "").lower().strip()
     if not host:
         return False
     registered = registrable_domain(host)
+    extras = tuple(item.strip().lower().lstrip("@") for item in extra.split(",") if item.strip())
     domains = tuple(_ATS_DOMAINS) + tuple(_BOARD_NAMES) + tuple(_STAFFING_DOMAINS)
+    domains += DEFAULT_RELAY_DOMAINS + extras
     return any(registered == item or host == item or host.endswith("." + item) for item in domains)
 
 

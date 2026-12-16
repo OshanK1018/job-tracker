@@ -333,7 +333,12 @@ class GmailClient:
             return delivered, [(message_id, exc) for message_id in message_ids if message_id not in done]
         return delivered, failed
 
-    def thread_reply_target(self, thread_id: str, owner_email: str = "") -> tuple[str, str]:
+    def thread_reply_target(
+        self,
+        thread_id: str,
+        owner_email: str = "",
+        relay_domains: str = "",
+    ) -> tuple[str, str]:
         """Metadata only: a usable recipient and the latest RFC Message-ID."""
         from job_tracker.followups import choose_reply_target
 
@@ -345,11 +350,11 @@ class GmailClient:
                     userId="me",
                     id=thread_id,
                     format="metadata",
-                    metadataHeaders=["From", "Reply-To", "Message-ID"],
+                    metadataHeaders=["From", "Reply-To", "To", "Cc", "Message-ID"],
                 )
             )
         )
-        return choose_reply_target(thread.get("messages") or [], owner_email)
+        return choose_reply_target(thread.get("messages") or [], owner_email, relay_domains)
 
     def create_draft(
         self,

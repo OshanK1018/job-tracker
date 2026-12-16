@@ -108,8 +108,14 @@ class Store:
         )
         self._conn.commit()
 
+    def messages_for_thread(self, thread_id: str) -> list[EmailMessage]:
+        if not thread_id:
+            return []
+        return [email for email in self.list_messages() if email.thread_id == thread_id]
+
     def scrub_message_bodies(self) -> None:
         """Drop subjects and bodies already on disk. Ids, addresses, and dates stay."""
+        self._conn.execute("PRAGMA secure_delete=ON")
         rows = self._conn.execute("SELECT message_id, payload FROM fetched_messages").fetchall()
         for row in rows:
             email = EmailMessage.model_validate_json(row["payload"])

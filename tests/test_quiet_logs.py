@@ -84,7 +84,8 @@ def test_daily_workflow_passes_quiet():
     assert "job-tracker daily" in text
     assert "0 13 * * *" in text
     assert "job-tracker-private-db-" in text
-    assert "openssl enc -aes-256-cbc -pbkdf2" in text
+    assert "openssl enc -aes-256-cbc -pbkdf2 -iter 600000" in text
+    assert "No cached database yet." in text
     assert "DB_ENCRYPTION_KEY" in text
     assert 'STORE_BODIES: "false"' in text
     assert "upload-artifact" not in text
