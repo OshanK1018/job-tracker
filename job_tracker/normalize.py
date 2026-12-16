@@ -6,7 +6,9 @@ _COMPANY_SUFFIX = re.compile(r"\b(incorporated|inc|llc|ltd|limited|corp|corporat
 
 
 def normalize_company(name: str) -> str:
-    text = name.lower().replace("&", " and ")
+    text = re.sub(r"\([^)]*\)", " ", name)
+    text = re.sub(r"(?i)\bheadquarters\b", " ", text)
+    text = text.lower().replace("&", " and ")
     text = text.replace("…", " ").replace("...", " ")
     text = text.replace(".", "")
     text = text.replace("'", "").replace("’", "")

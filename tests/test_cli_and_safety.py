@@ -87,7 +87,8 @@ def test_gitignore_and_env_example():
             "ANTHROPIC_OUTPUT_USD_PER_MILLION",
             "ANTHROPIC_MAX_USD_PER_RUN",
         }:
-            float(value.strip())
+            if value.strip():
+                float(value.strip())
             continue
         assert value.strip() == "", key
 

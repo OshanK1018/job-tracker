@@ -76,7 +76,7 @@ def merge_applications(
 
         _apply_message(target, email, classification, zone)
 
-    consolidated = _consolidate(list(apps.values()))
+    consolidated = _fold_unknown_boards(_consolidate(list(apps.values())))
     for app in consolidated:
         if since and app.date_applied and app.date_applied < since:
             earliest = app.earliest_message_day
@@ -133,6 +133,25 @@ def _apply_message(
         contact = human_contact(email.from_addr)
         if contact:
             app.contact_email = contact
+
+
+def _fold_unknown_boards(apps: list[Application]) -> list[Application]:
+    """An Unknown (Board) row joins a named employer with the same role."""
+    named = [app for app in apps if not app.company.lower().startswith("unknown (")]
+    unknown = [app for app in apps if app.company.lower().startswith("unknown (")]
+    kept_unknown: list[Application] = []
+    for extra in unknown:
+        match = None
+        for app in named:
+            if extra.role and app.role and roles_similar(extra.role, app.role, app.company):
+                match = app
+                break
+        if match is None:
+            kept_unknown.append(extra)
+            continue
+        _absorb(match, extra)
+        match.role = prefer_role_display(match.role, extra.role, match.company)
+    return named + kept_unknown
 
 
 def _consolidate(apps: list[Application]) -> list[Application]:

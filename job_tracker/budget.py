@@ -12,8 +12,11 @@ ESTIMATED_CALL_INPUT_TOKENS = 1500
 ESTIMATED_CALL_OUTPUT_TOKENS = 200
 
 # https://platform.claude.com/docs/en/models/overview
+# https://platform.claude.com/docs/en/about-claude/pricing
+# Haiku 5.5 base rate is the under-100k-token price. Env overrides win.
 MODEL_PRICES_PER_MILLION = {
     "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-haiku-5-5": (0.10, 0.50),
 }
 
 
@@ -39,16 +42,21 @@ class SpendLedger:
         sheet_total: float = 0,
         on_total=None,
     ):
-        rates = MODEL_PRICES_PER_MILLION.get(
-            settings.anthropic_model,
-            (settings.anthropic_input_usd_per_mtok, settings.anthropic_output_usd_per_mtok),
-        )
+        table = MODEL_PRICES_PER_MILLION.get(settings.anthropic_model, (2.0, 10.0))
         self.store = store
         self.command = command
         self.today = today
         self.model = settings.anthropic_model
-        self.input_rate = settings.anthropic_input_usd_per_mtok or rates[0]
-        self.output_rate = settings.anthropic_output_usd_per_mtok or rates[1]
+        self.input_rate = (
+            settings.anthropic_input_usd_per_mtok
+            if settings.anthropic_input_usd_per_mtok is not None
+            else table[0]
+        )
+        self.output_rate = (
+            settings.anthropic_output_usd_per_mtok
+            if settings.anthropic_output_usd_per_mtok is not None
+            else table[1]
+        )
         self.max_run = settings.anthropic_max_usd_per_run
         self.max_total = settings.anthropic_max_usd_total
         self.run_usd = 0.0

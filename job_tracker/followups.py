@@ -190,6 +190,10 @@ def _usable_address(value: str, owner_email: str, split_address, is_relay_domain
     domain = addr.split("@", 1)[1]
     if is_relay_domain(domain):
         return ""
+    from job_tracker.quality import is_marketing_recipient
+
+    if is_marketing_recipient(addr):
+        return ""
     return addr
 
 

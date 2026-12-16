@@ -27,6 +27,39 @@ DEFAULT_DENY_DOMAINS = (
     "jomashop.com",
     "chase.com",
     "insideapple.apple.com",
+    "educative.io",
+    "udacity.com",
+    "coursera.org",
+    "codepath.org",
+    "pmi.org",
+    "scholarshipowl.com",
+    "newegg.com",
+    "redditmail.com",
+    "grubhub.com",
+    "uber.com",
+    "aldi.com",
+    "shop.app",
+    "abercrombie.com",
+    "topgolf.com",
+    "klarna.com",
+    "horacemann.com",
+    "salliemae.com",
+    "glassdoor.com",
+    "haystackapp.com",
+    "public.govdelivery.com",
+)
+
+# Hosts that are promos even when the parent domain is an ATS or a board.
+# indeed.com itself stays, so a real Indeed confirmation is not dropped.
+_ALERT_HOSTS = (
+    "jobalert.indeed.com",
+    "match.indeed.com",
+    "connect.dice.com",
+    "em.linkedin.com",
+    "newsletters.nyc.gov",
+    "notification.capitalone.com",
+    "communication.capitalone.com",
+    "prospect.salliemae.com",
 )
 
 # Leftmost label of a marketing subdomain. Compared only when the mail has no ATS signal.
@@ -337,6 +370,49 @@ def registrable_domain(host: str) -> str:
     return host
 
 
+def _host_matches(domain: str, hosts: tuple[str, ...]) -> bool:
+    host = (domain or "").lower()
+    return any(host == item or host.endswith("." + item) for item in hosts)
+
+
+def pre_claude_skip(email: EmailMessage, denylist: set[str]) -> str:
+    """Drop retail, courses, and board promos before a Claude call.
+
+    ATS confirmations stay. gmail.com is not a denylisted domain.
+    """
+    domain = sender_domain(email.from_addr)
+    if _host_matches(domain, _ALERT_HOSTS):
+        return "denylist"
+    if _is_ats(domain):
+        return ""
+    registered = registrable_domain(domain)
+    blocked = registered in denylist or _host_matches(domain, tuple(denylist))
+    if blocked:
+        return "denylist"
+    text = f"{email.subject}\n{email.body}".lower()
+    if _has_strong_application_signal(text):
+        return ""
+    if _promo_sender(email):
+        return "promo_sender"
+    if "is still available" in text or "questionnaire alert" in text:
+        return "promo"
+    return ""
+
+
+def is_marketing_recipient(address: str) -> bool:
+    """True for notification and denylisted marketing mailboxes."""
+    addr = (address or "").lower()
+    if "@" not in addr:
+        return False
+    domain = addr.split("@", 1)[1]
+    if domain.startswith("notification.") or domain.startswith("notifications."):
+        return True
+    if _host_matches(domain, _ALERT_HOSTS):
+        return True
+    registered = registrable_domain(domain)
+    return registered in set(DEFAULT_DENY_DOMAINS) or _host_matches(domain, DEFAULT_DENY_DOMAINS)
+
+
 def is_non_job(
     email: EmailMessage,
     classification: Classification,
@@ -358,9 +434,9 @@ def is_non_job(
             owner_email=owner_email,
         )
     domain = sender_domain(email.from_addr)
-    registered = registrable_domain(domain)
-    if registered in denylist or any(domain == item or domain.endswith("." + item) for item in denylist):
-        return "denylist"
+    early = pre_claude_skip(email, denylist)
+    if early:
+        return early
     if _is_ats(domain):
         return ""
     text = f"{email.subject}\n{email.body}".lower()
@@ -809,8 +885,8 @@ def sanitize_company(
     had_link = bool(raw) and ("http" in raw.lower() or "](" in raw)
     if had_link and display:
         return display
-    cleaned = _strip_ats_company(_agent_brand(_tidy_company(raw)))
-    if _same_party(cleaned, user_name, owner_email):
+    cleaned = _polish_company(_strip_ats_company(_agent_brand(_tidy_company(raw))))
+    if _same_party(cleaned, user_name, owner_email) or _looks_like_comma_name(cleaned):
         cleaned = ""
     if cleaned and not _company_is_junk(cleaned):
         return cleaned
@@ -833,6 +909,7 @@ def _clean_role_phrasing(text: str) -> str:
         updated = re.sub(r"(?i)\s+was submitted successfully\.?$", "", cleaned).strip()
         updated = re.sub(r"(?i)\s+has been submitted(?: successfully)?\.?$", "", updated).strip()
         updated = re.sub(r"(?i)^the\s+", "", updated).strip()
+        updated = re.sub(r"(?i)^position\s+of\s*", "", updated).strip()
         updated = re.sub(r"(?i)\s+(?:role|position|job)$", "", updated).strip()
         if updated == cleaned:
             break
@@ -866,9 +943,22 @@ def resolve_company_and_source(
         if employer and not _looks_like_board(employer):
             return employer, board
         return f"Unknown ({board})", board
-    if company and _personal_webmail(email.from_addr) and _looks_like_person(company):
-        sender_name, _addr = split_address(email.from_addr)
-        fallback = _signature_company(email.body, company, sender_name)
+    sender_name, _addr = split_address(email.from_addr)
+    local = _addr.split("@", 1)[0].lower() if "@" in (_addr or "") else ""
+    generic_local = local in {"jobs", "careers", "hiring", "hr", "info", "recruiting", "talent"}
+    personal_mailbox = (
+        bool(local) and not generic_local and "noreply" not in local and "no-reply" not in local
+    )
+    named_person = (
+        bool(company)
+        and _looks_like_person(company)
+        and (
+            _personal_webmail(email.from_addr)
+            or (company.lower() == (sender_name or "").lower() and personal_mailbox)
+        )
+    )
+    if named_person:
+        fallback = _signature_company(email.body, company or "", sender_name)
         fallback = fallback or _company_from_domain(sender_domain(email.from_addr))
         if fallback and not _looks_like_person(fallback):
             return fallback, raw_source or "Email"
@@ -989,6 +1079,27 @@ def _employer_from_text(subject: str, body: str) -> str | None:
         if match:
             return match.group(1).strip()
     return None
+
+
+_JUNK_COMPANY_NAMES = {"hiring team", "this time", "the team", "recruiting team"}
+
+
+def _polish_company(text: str) -> str:
+    if not text:
+        return ""
+    text = re.sub(r"(?i)\s+using\s+.+\s+services$", "", text).strip()
+    text = re.sub(r"(?i)\s+and our products$", "", text).strip()
+    text = re.sub(r"(?i)\s+and$", "", text).strip()
+    text = re.sub(r"(?i)\s+workday$", "", text).strip()
+    text = re.sub(r"(?i)^hris\s+", "", text).strip()
+    text = re.sub(r"(?i)^(.+?)\.com\s+recruiting$", r"\1", text).strip()
+    if text.lower() in _JUNK_COMPANY_NAMES or _looks_like_comma_name(text):
+        return ""
+    return text
+
+
+def _looks_like_comma_name(text: str) -> bool:
+    return re.fullmatch(r"[A-Z][a-z]+,\s+[A-Z][a-z]+", text or "") is not None
 
 
 def _strip_ats_company(text: str) -> str:
