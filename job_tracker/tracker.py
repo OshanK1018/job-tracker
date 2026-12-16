@@ -139,7 +139,8 @@ def _apply_message(
             app.contact_email = contact
 
 
-_ROLE_LEVEL_WORDS = frozenset({"senior", "junior", "sr", "jr", "lead", "i", "ii", "iii", "iv", "level"})
+# Senior and Junior are different jobs. Only a trailing level marker is a strong match.
+_ROLE_LEVEL_WORDS = frozenset({"i", "ii", "iii", "iv", "level"})
 
 
 def _is_unknown_board(company: str) -> bool:
@@ -186,13 +187,36 @@ def _unique_board_match(extra: Application, named: list[Application]) -> Applica
     return None
 
 
+def _is_bare_unknown(company: str) -> bool:
+    return normalize_company(company) == "unknown"
+
+
+def _unique_exact_match(extra: Application, named: list[Application]) -> Application | None:
+    if not normalize_role(extra.role):
+        return None
+    exact = [
+        app for app in named if normalize_role(app.role) and _roles_exact(extra.role, app.role, app.company)
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    return None
+
+
 def _fold_unknown_boards(apps: list[Application]) -> list[Application]:
-    """Join an Unknown (Board) row only when the employer match is exact or uniquely strong."""
-    named = [app for app in apps if not _is_unknown_board(app.company)]
-    unknown = [app for app in apps if _is_unknown_board(app.company)]
+    """Join an Unknown row only when the employer match is exact, or uniquely strong for a board."""
+    named = [app for app in apps if not _is_unknown_board(app.company) and not _is_bare_unknown(app.company)]
+    boards = [app for app in apps if _is_unknown_board(app.company)]
+    bare = [app for app in apps if _is_bare_unknown(app.company)]
     kept_unknown: list[Application] = []
-    for extra in unknown:
+    for extra in boards:
         match = _unique_board_match(extra, named)
+        if match is None:
+            kept_unknown.append(extra)
+            continue
+        _absorb_board(match, extra)
+        match.role = prefer_role_display(match.role, extra.role, match.company)
+    for extra in bare:
+        match = _unique_exact_match(extra, named)
         if match is None:
             kept_unknown.append(extra)
             continue

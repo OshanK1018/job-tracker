@@ -3,6 +3,10 @@ import re
 from job_tracker.constants import MISSING_ROLE
 
 _COMPANY_SUFFIX = re.compile(r"\b(incorporated|inc|llc|ltd|limited|corp|corporation|company|co|plc)\b")
+_ATS_SUFFIX = re.compile(
+    r"(?i)\s*@\s*(?:icims|greenhouse|lever|workday|myworkday|taleo|bamboohr|jazzhr|applytojob|"
+    r"ashby|jobvite|workable|smartrecruiters|ukg|paylocity|successfactors|ultipro|careerplug)\b.*$"
+)
 _UNKNOWN_BOARD = re.compile(r"(?i)^unknown\s*\(([^)]+)\)\s*$")
 _RECRUITING_TEAM = re.compile(r"^(?:the\s+)?(.+?)\s+(?:recruitment|recruiting|talent acquisition)\s+team$")
 _RECRUITING_TEAM_DISPLAY = re.compile(
@@ -19,8 +23,13 @@ _CANONICAL_COMPANY = {
 }
 
 
+def strip_ats_suffix(name: str) -> str:
+    """'Chenega Corp @ icims' is Chenega Corp."""
+    return _ATS_SUFFIX.sub("", name or "").strip()
+
+
 def normalize_company(name: str) -> str:
-    raw = (name or "").strip()
+    raw = strip_ats_suffix((name or "").strip())
     unknown = _UNKNOWN_BOARD.match(raw)
     if unknown:
         board = _company_key(unknown.group(1))
@@ -34,7 +43,7 @@ def normalize_company(name: str) -> str:
 
 def company_display_name(name: str) -> str:
     """Prefer the employer over an abbreviation or a recruiting-team label."""
-    stripped = name.strip()
+    stripped = strip_ats_suffix(name.strip())
     team = _RECRUITING_TEAM_DISPLAY.match(stripped)
     if team:
         stripped = team.group(1).strip()

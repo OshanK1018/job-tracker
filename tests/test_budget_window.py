@@ -6,10 +6,17 @@ from job_tracker.budget import SpendLedger
 from job_tracker.classifier import AnthropicClassifier, request_sampling
 from job_tracker.config import Settings
 from job_tracker.constants import LOGIC_VERSION, SHEET_HEADERS
-from job_tracker.followups import _usable_address
+from job_tracker.followups import _usable_address, select_followups
 from job_tracker.mail import split_address
 from job_tracker.models import Status
-from job_tracker.pipeline import ambiguous_messages, run_classify_ambiguous, run_daily, run_sync
+from job_tracker.pipeline import (
+    ambiguous_messages,
+    partition_cached,
+    run_classify_ambiguous,
+    run_daily,
+    run_rebuild,
+    run_sync,
+)
 from job_tracker.quality import (
     DEFAULT_DENY_DOMAINS,
     is_non_job,
@@ -318,14 +325,21 @@ def test_hiring_senders_reach_claude_and_indeed_alerts_still_drop():
         subject="Assessment ready",
         body="Your assessment is ready.",
     )
-    successfactors = message(
-        from_addr="SuccessFactors <email@sfcustomeremail.com>",
-        subject="Application received",
-        body="A candidate update is waiting.",
-    )
-    for hiring in (amazon, modern, hirevue, successfactors):
+    for hiring in (amazon, modern, hirevue):
         assert pre_claude_skip(hiring, deny) == ""
         assert is_non_job(hiring, classification(), deny) == ""
+    salesforce_job = message(
+        from_addr="Jobs <email@sfcustomeremail.com>",
+        subject="Application received",
+        body="Thank you for your application.",
+    )
+    salesforce_ad = message(
+        from_addr="Salesforce <email@sfcustomeremail.com>",
+        subject="Your weekly briefing",
+        body="Read the latest product news. Unsubscribe.",
+    )
+    assert pre_claude_skip(salesforce_job, deny) == ""
+    assert pre_claude_skip(salesforce_ad, deny) == "promo_sender"
 
     invitation = message(
         from_addr="Indeed <jobs@match.indeed.com>",
@@ -449,7 +463,7 @@ def test_a_unique_strong_board_role_folds_and_two_exact_matches_do_not():
             ),
             (
                 message(id="m2", thread_id="t2", date=dt("2026-10-08")),
-                classification(company="Unknown (Indeed)", role="Senior Nurse", status=Status.APPLIED),
+                classification(company="Unknown (Indeed)", role="Nurse II", status=Status.APPLIED),
             ),
         ]
     )
@@ -457,6 +471,29 @@ def test_a_unique_strong_board_role_folds_and_two_exact_matches_do_not():
     assert unique[0].company == "Northwind Labs"
     assert unique[0].status == Status.REJECTED
     assert "t2" in unique[0].thread_ids
+
+    seniority = merge_applications(
+        [
+            (
+                message(id="m1", thread_id="t1", date=dt("2026-10-01")),
+                classification(company="Northwind Labs", role="Nurse", status=Status.REJECTED),
+            ),
+            (
+                message(id="m2", thread_id="t2", date=dt("2026-10-08")),
+                classification(company="Unknown (Indeed)", role="Senior Nurse", status=Status.APPLIED),
+            ),
+            (
+                message(id="m3", thread_id="t3", date=dt("2026-10-09")),
+                classification(company="Unknown (Indeed)", role="Junior Nurse", status=Status.APPLIED),
+            ),
+        ]
+    )
+    assert {(app.company, app.role) for app in seniority} == {
+        ("Northwind Labs", "Nurse"),
+        ("Unknown (Indeed)", "Senior Nurse"),
+        ("Unknown (Indeed)", "Junior Nurse"),
+    }
+    assert next(app for app in seniority if app.company == "Northwind Labs").status == Status.REJECTED
 
     ambiguous = merge_applications(
         [
@@ -569,4 +606,200 @@ def test_rule_skip_is_not_downloaded_again_when_bodies_are_omitted(tmp_path):
     gmail.fetched.clear()
     run_sync(settings, today=TODAY, gmail=gmail, sheets=sheets, llm=StubLLM(), store=store)
     assert gmail.fetched == []
+    store.close()
+
+
+def test_ats_suffix_board_name_and_footer_are_not_duplicate_companies():
+    assert sanitize_company("Chenega Corp @ icims") == "Chenega Corp"
+    assert sanitize_company("MJHS @ icims") == "MJHS"
+    assert sanitize_company("View as webpage") is None
+    assert sanitize_company("View in browser") is None
+    assert sanitize_company("Unsubscribe") is None
+    linkedin, source = resolve_company_and_source(
+        message(from_addr="LinkedIn <jobs@linkedin.com>", subject="Update", body="Hello"),
+        "LinkedIn",
+        "Email",
+    )
+    assert linkedin == "Unknown (LinkedIn)"
+    assert source == "LinkedIn"
+    employer, _source = resolve_company_and_source(
+        message(
+            from_addr="Aston Carter <jobs@astoncarter.example>",
+            subject="Office Services Coordinator",
+            body="Your application to Aston Carter.",
+        ),
+        "View as webpage",
+        "Email",
+    )
+    assert employer == "Aston Carter"
+    apps = merge_applications(
+        [
+            (
+                message(id="m1", thread_id="t1", date=dt("2026-10-01")),
+                classification(company="Chenega", role="Help Desk Technician", status=Status.REJECTED),
+            ),
+            (
+                message(id="m2", thread_id="t2", date=dt("2026-09-02")),
+                classification(
+                    company="Chenega Corp @ icims",
+                    role="Help Desk Technician",
+                    status=Status.APPLIED,
+                ),
+            ),
+            (
+                message(id="m3", thread_id="t3", date=dt("2026-10-03")),
+                classification(company="MJHS @ icims", role="Aide", status=Status.APPLIED),
+            ),
+            (
+                message(id="m4", thread_id="t4", date=dt("2026-10-04")),
+                classification(
+                    company="Home Surplus",
+                    role="Commercial Operations Coordinator",
+                    status=Status.REJECTED,
+                ),
+            ),
+            (
+                message(id="m5", thread_id="t5", date=dt("2026-11-01")),
+                classification(
+                    company="Unknown",
+                    role="Commercial Operations Coordinator",
+                    status=Status.APPLIED,
+                ),
+            ),
+        ]
+    )
+    by_role = {(app.company, app.role): app for app in apps}
+    chenega = next(app for app in apps if "chenega" in app.company.lower())
+    assert chenega.role == "Help Desk Technician"
+    assert chenega.status == Status.REJECTED
+    assert len([app for app in apps if "chenega" in app.company.lower()]) == 1
+    assert by_role[("MJHS", "Aide")].company == "MJHS"
+    surplus = by_role[("Home Surplus", "Commercial Operations Coordinator")]
+    assert surplus.status == Status.REJECTED
+    assert "t5" in surplus.thread_ids
+    assert not any(app.company == "Unknown" for app in apps)
+
+
+def test_skip_markers_on_sent_personal_mail_do_not_become_rows(tmp_path):
+    owner = "alex@gmail.com"
+    real = message(
+        id="job",
+        thread_id="t-job",
+        from_addr="Jobs <jobs@northwind.example>",
+        subject="Thank you for applying",
+        body="We received your application.",
+        date=dt("2026-10-01"),
+    )
+    sent_job = message(
+        id="sent-job",
+        thread_id="t-sent-job",
+        from_addr=f"Alex Example <{owner}>",
+        to_addr="Cedar Clinic <jobs@cedar.example>",
+        subject="Nurse application — Alex Example",
+        body="I am applying for Nurse at Cedar Clinic.",
+        label_ids=["SENT"],
+        date=dt("2026-10-02"),
+    )
+    person = message(
+        id="sent-person",
+        thread_id="t-person",
+        from_addr=f"Alex Example <{owner}>",
+        to_addr="Riley Quinn <riley@brightpath.example>",
+        subject="Hello",
+        body="Catching up.",
+        label_ids=["SENT"],
+        date=dt("2026-11-01"),
+    )
+    domain = message(
+        id="sent-domain",
+        thread_id="t-domain",
+        from_addr=f"Alex Example <{owner}>",
+        to_addr="Info <info@amberstoneconsulting.example>",
+        subject="Hello",
+        body="Catching up.",
+        label_ids=["SENT"],
+        date=dt("2026-11-01"),
+    )
+    craig = message(
+        id="sent-craig",
+        thread_id="t-craig",
+        from_addr=f"Alex Example <{owner}>",
+        to_addr="Reply <post@job.craigslist.org>",
+        subject="Hello",
+        body="Not a job.",
+        label_ids=["SENT"],
+        date=dt("2026-11-01"),
+    )
+    existing = message(
+        id="existing",
+        thread_id="t-existing",
+        from_addr="Recruiter <jobs@consulting.example>",
+        subject="Update",
+        body="We received your application.",
+        date=dt("2026-10-01"),
+    )
+    later_skip = message(
+        id="sent-existing",
+        thread_id="t-later",
+        from_addr=f"Alex Example <{owner}>",
+        to_addr="Dana Example <dana@consulting.example>",
+        subject="Hello",
+        body="Thanks again.",
+        label_ids=["SENT"],
+        date=dt("2026-12-01"),
+    )
+    store = Store(tmp_path / "rebuild.sqlite")
+    skip = classification(
+        company=None,
+        role=None,
+        status=Status.APPLIED,
+        reason="Not a job-application email",
+        method="rules",
+        is_application=False,
+    )
+    store.save_message(real)
+    store.save_classification(
+        real.id,
+        classification(company="Northwind Labs", role="Nurse", status=Status.APPLIED, is_application=True),
+        LOGIC_VERSION,
+    )
+    store.save_message(sent_job)
+    store.save_classification(
+        sent_job.id,
+        classification(company="Cedar Clinic", role="Nurse", status=Status.APPLIED, is_application=True),
+        LOGIC_VERSION,
+    )
+    store.save_message(existing)
+    store.save_classification(
+        existing.id,
+        classification(company="Dana Example", role="Nurse", status=Status.REJECTED, is_application=True),
+        LOGIC_VERSION,
+    )
+    for email in (person, domain, craig, later_skip):
+        store.save_message(email)
+        store.save_classification(email.id, skip, LOGIC_VERSION)
+
+    settings = _settings(tmp_path, owner_email=owner, user_name="Alex Example")
+    sheets = _Sheets([list(SHEET_HEADERS)])
+    stats = run_rebuild(settings, today=TODAY, sheets=sheets, store=store)
+    assert stats.claude_calls == 0
+    companies = [row[0] for row in sheets.rows[1:]]
+    assert "Northwind Labs" in companies
+    assert "Cedar Clinic" in companies
+    assert "Riley Quinn" not in companies
+    assert "Amberstoneconsulting" not in companies
+    assert "Unknown (Craigslist)" not in companies
+    dana = next(row for row in sheets.rows[1:] if row[0] == "Dana Example")
+    assert dana[4] == "2026-10-01"
+    assert dana[5] == "rejected"
+
+    kept, _drops = partition_cached(store, set(), owner_email=owner, user_name="Alex Example")
+    apps = merge_applications(kept)
+    due = select_followups(apps, TODAY, {})
+    due_companies = {app.company for app in due}
+    assert "Riley Quinn" not in due_companies
+    assert "Amberstoneconsulting" not in due_companies
+    assert "Unknown (Craigslist)" not in due_companies
+    assert all("riley@" not in app.contact_email for app in apps)
+    assert all("amberstoneconsulting" not in app.contact_email for app in apps)
     store.close()

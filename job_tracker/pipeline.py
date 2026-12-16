@@ -202,6 +202,11 @@ def _cached_message_is_usable(store: Store, email: EmailMessage) -> bool:
 
 
 def _save_skip(store: Store, email: EmailMessage, reason: str) -> None:
+    """Remember a rule skip under LOGIC_VERSION so a later run does not download it again.
+
+    Bump LOGIC_VERSION when routing rules change. An old marker would keep
+    skipping a message that the new rules should classify.
+    """
     from job_tracker.models import Status
 
     store.save_classification(

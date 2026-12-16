@@ -4,7 +4,7 @@ import re
 
 from job_tracker.mail import clean_capture, sender_domain, split_address
 from job_tracker.models import Classification, EmailMessage, Status
-from job_tracker.normalize import display_role
+from job_tracker.normalize import display_role, strip_ats_suffix
 from job_tracker.rules import detect_body_status
 
 # Retail and rewards mail that showed up as fake applications. Extra domains
@@ -73,7 +73,6 @@ _HIRING_SENDER_DOMAINS = (
     "amazon.jobs",
     "modernhire.com",
     "hirevue.com",
-    "sfcustomeremail.com",
     "successfactors.com",
     "sapsf.com",
     "sparkhire.com",
@@ -417,6 +416,12 @@ def pre_claude_skip(email: EmailMessage, denylist: set[str]) -> str:
     """
     domain = sender_domain(email.from_addr)
     text = f"{email.subject}\n{email.body}".lower()
+    # sfcustomeremail.com is Salesforce marketing. Keep it only when the
+    # message itself is about an application or an interview.
+    if _host_matches(domain, ("sfcustomeremail.com",)):
+        if _has_application_or_interview(text):
+            return ""
+        return "promo_sender"
     if _is_hiring_sender(domain):
         return ""
     if _host_matches(domain, ("match.indeed.com",)):
@@ -632,6 +637,8 @@ def _recipient_company(to_header: str) -> str | None:
 def _company_from_domain(domain: str) -> str | None:
     if not domain or _is_ats(domain) or _is_hiring_sender(domain):
         return None
+    if _host_matches(domain, ("sfcustomeremail.com",)):
+        return None
     label = registrable_domain(domain).split(".")[0]
     if not label or label in _WEBMAIL_DOMAINS or label in {"gmail", "yahoo", "outlook", "hotmail"}:
         return None
@@ -798,6 +805,9 @@ def select_applications(
     for email, result in pairs:
         if result is None:
             drop("no_classification")
+            continue
+        if result.is_application is False:
+            drop("not_job_related")
             continue
         if _is_survey(email, result):
             drop("survey")
@@ -976,9 +986,11 @@ def resolve_company_and_source(
         user_name=user_name,
         owner_email=owner_email,
     )
-    if _is_ats_name(company or ""):
+    if _is_ats_name(company or "") or _looks_like_board(company or ""):
+        if not board and company:
+            board = _board_name("", company)
         company = None
-    if board and (not company or _looks_like_board(company)):
+    if board and not company:
         employer = _employer_not_ats(
             _employer_from_text(email.subject, email.body),
             _employer_display_name(email),
@@ -1164,6 +1176,9 @@ def _board_name(from_header: str, company: str) -> str | None:
         return "Indeed"
     if "craigslist" in lowered:
         return "Craigslist"
+    label = _BOARD_LABELS.get(lowered.strip())
+    if label:
+        return label
     return None
 
 
@@ -1211,6 +1226,19 @@ _ATS_NAME_KEYS = frozenset(
 )
 
 _JOB_BOARDS = frozenset({"Indeed", "ZipRecruiter", "Craigslist", "LinkedIn"})
+_BOARD_LABELS = {name.lower(): name for name in _BOARD_NAMES.values()}
+
+_FOOTER_COMPANY = frozenset(
+    {
+        "view as webpage",
+        "view in browser",
+        "view this email in your browser",
+        "unsubscribe",
+        "unsubscribe here",
+        "email preferences",
+        "manage preferences",
+    }
+)
 
 _HIRING_CONTEXT = (
     "interview",
@@ -1238,9 +1266,14 @@ _APPLICATION_OR_INVITATION = _HIRING_CONTEXT + (
 )
 
 
+def _has_application_or_interview(text: str) -> bool:
+    return any(phrase in text for phrase in ("application", "interview", "assessment"))
+
+
 def _polish_company(text: str) -> str:
     if not text:
         return ""
+    text = strip_ats_suffix(text)
     text = re.sub(r"(?i)\s+using\s+.+\s+services$", "", text).strip()
     text = re.sub(r"(?i)\s+and our products$", "", text).strip()
     text = re.sub(r"(?i)\s+and$", "", text).strip()
@@ -1254,7 +1287,10 @@ def _polish_company(text: str) -> str:
     )
     if team:
         text = team.group(1).strip()
-    if text.lower() in _JUNK_COMPANY_NAMES or _looks_like_comma_name(text) or _is_ats_name(text):
+    lowered = text.lower()
+    if lowered in _JUNK_COMPANY_NAMES or lowered in _FOOTER_COMPANY or _looks_like_comma_name(text):
+        return ""
+    if _is_ats_name(text) or _looks_like_board(text):
         return ""
     return text
 
