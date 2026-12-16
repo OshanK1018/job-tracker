@@ -116,7 +116,7 @@ Set `USER_NAME` to your own name so it is never stored as a company. The address
 
 `backfill` reads mail on or after that date (inclusive). `sync` reads from the last successful run, minus one day of overlap, or the last 14 days if you have never synced. "Today" is the calendar date in `TRACKER_TIMEZONE` (or `TZ` if that is unset), default `America/New_York`, not UTC.
 
-`followups --dry-run` lists which applied rows would get a draft and does not call Claude or create drafts. Add `--with-text` to generate the draft text. Without `--dry-run`, drafts are saved in Gmail Drafts, at most `--limit` per run (default 10), most recent applied date first. A row is skipped if a draft was saved in the last 7 days, the status is not `applied`, the company is `Unknown` or looks like marketing (`talent community`, `newsletter`, `join ...`), Notes contain `no followup`, or the row has been quiet for more than `FOLLOWUP_MAX_AGE_DAYS` (default 60). A real name such as `Harbor Community Center` is kept. When a thread id exists, the recipient is the saved contact, or else the latest usable From, Reply-To, or—when the latest message is one you sent—its To or Cc. `--dry-run` uses those headers from the local cache when Gmail is not opened. Noreply, notification, and relay hosts (`JOB_RELAY_DOMAINS`, plus clearcompany.com and testedrecruits.com) are skipped. If nothing usable is found, the row is reported as skipped. The draft is a reply in the thread when a thread id exists. The body is plain text and signed with `USER_NAME`. Open the draft and send it yourself if you want to. This program never sends. `--quiet`, `daily`, or a `CI` / `GITHUB_ACTIONS` environment prints only counts. Use that anywhere logs are retained.
+`followups --dry-run` lists which applied rows would get a draft and does not call Claude or create drafts. Add `--with-text` to generate the draft text. Without `--dry-run`, drafts are saved in Gmail Drafts, at most `--limit` per run (default 10), most recent applied date first. A row is skipped if a draft was saved in the last 7 days, the status is not `applied`, the company is `Unknown` or looks like marketing (`talent community`, `newsletter`, `join ...`), Notes contain `no followup`, or the row has been quiet for more than `FOLLOWUP_MAX_AGE_DAYS` (default 60). A real name such as `Harbor Community Center` is kept. When a thread id exists, the recipient is the saved contact when that address is usable. A saved noreply, notification, or relay address falls back to the latest usable From, Reply-To, or—when the latest message is one you sent—its To or Cc. `--dry-run` uses those headers from the local cache when Gmail is not opened. Noreply, notification, and relay hosts (`JOB_RELAY_DOMAINS`, plus clearcompany.com and testedrecruits.com) are skipped. If nothing usable is found, the row is reported as skipped. The draft is a reply in the thread when a thread id exists. The body is plain text and signed with `USER_NAME`. Open the draft and send it yourself if you want to. This program never sends. `--quiet`, `daily`, or a `CI` / `GITHUB_ACTIONS` environment prints only counts. Use that anywhere logs are retained.
 
 ## Cost
 
@@ -173,11 +173,28 @@ Rows with no role are kept separate per Gmail thread so two Greenhouse applicati
 
 ## Daily run
 
-`daily` runs an incremental `sync`, updates the sheet, creates up to 10 follow-up drafts, and writes a `Follow-ups` tab for that day's quiet applications (company, role, applied date, days quiet, draft created y/n). It prints counts only. Auth failure exits non-zero. It never sends mail.
+`daily` runs an incremental `sync`, updates the sheet, creates up to 10 follow-up drafts, and writes a `Follow-ups` tab for that day's quiet applications (company, role, applied date, days quiet, draft created y/n). Its output is counts only: no subjects, bodies, addresses, company names, or roles. Auth failure exits non-zero. It never sends mail.
 
-`.github/workflows/daily.yml` runs `job-tracker daily` at 13:00 UTC, every day. That is 8:00 America/New_York in standard time and 9:00 during EDT, because GitHub cron does not follow daylight saving time. The job skips itself, with a zero exit, when any of these Actions secrets is missing: `ANTHROPIC_API_KEY`, `GOOGLE_TOKEN_JSON`, `GOOGLE_CREDENTIALS_JSON`, `SHEET_ID`, `OWNER_EMAIL`, `USER_NAME`.
+`.github/workflows/daily.yml` runs `job-tracker daily` at 13:00 UTC, every day. That is 8:00 America/New_York in standard time and 9:00 during EDT, because GitHub cron does not follow daylight saving time. The job skips itself, with a zero exit, when any required Actions secret is missing. These seven are required for a complete daily run:
 
-Actions cache is not private. A fork `pull_request` workflow can restore caches created on the default branch, so the daily job never stores message bodies there (`STORE_BODIES=false` keeps ids, addresses, dates, classifications, spend, and draft history only). The file is encrypted with `openssl` AES-256-CBC and the `DB_ENCRYPTION_KEY` secret before `actions/cache` saves it. If that secret is missing, the database is not cached. The cache key prefix is `job-tracker-private-db-`, CI does not restore it, and older entries are deleted so one rolling copy remains. A cache miss makes the next sync look back 14 days. The hidden Meta sheet stores `total_usd` and `last_sync`, and a run uses the larger of the sheet total and the database total, so the lifetime cap survives a lost cache. The workflow never prints the database, subjects, bodies, or secret values.
+- `ANTHROPIC_API_KEY`
+- `GOOGLE_TOKEN_JSON`
+- `GOOGLE_CREDENTIALS_JSON`
+- `SHEET_ID`
+- `OWNER_EMAIL`
+- `USER_NAME`
+- `DB_ENCRYPTION_KEY`
+
+Without `DB_ENCRYPTION_KEY` the job can still run, but it does not cache the database. The other six must be set or the workflow skips.
+
+Actions cache is not private. A fork `pull_request` workflow can restore caches created on the default branch, so the daily job never stores message bodies there (`STORE_BODIES=false` keeps ids, addresses, dates, classifications, spend, and draft history only). The file is encrypted with `openssl enc -aes-256-cbc -pbkdf2 -iter 600000` and the `DB_ENCRYPTION_KEY` secret before `actions/cache` saves it. Encrypt and decrypt use the same `-iter 600000`. A cache entry written with older openssl settings fails decrypt with `bad decrypt`. That fails the daily job. The database on the runner is not corrupted, and the sheet is unchanged. Delete the old cache entry, then rerun:
+
+```bash
+gh cache list --repo OshanK1018/job-tracker
+gh cache delete <cache-id> --repo OshanK1018/job-tracker
+```
+
+Or open the repository Actions tab, then Caches, and delete keys that start with `job-tracker-private-db-`. The next run starts with no cache and looks back 14 days. If `DB_ENCRYPTION_KEY` is missing, the database is not cached. CI does not restore that prefix. The hidden Meta sheet stores `total_usd` and `last_sync`, and a run uses the larger of the sheet total and the database total, so the lifetime cap survives a lost cache. The workflow never prints the database, subjects, bodies, or secret values.
 
 ## Tests
 

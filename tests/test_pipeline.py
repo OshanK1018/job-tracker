@@ -3,7 +3,14 @@ from datetime import date
 from job_tracker.config import Settings
 from job_tracker.constants import SHEET_HEADERS
 from job_tracker.models import Application, Status
-from job_tracker.pipeline import build_sheet_update, resolve_since, run_backfill, run_followups, run_sync
+from job_tracker.pipeline import (
+    _recipient_for_draft,
+    build_sheet_update,
+    resolve_since,
+    run_backfill,
+    run_followups,
+    run_sync,
+)
 from job_tracker.sheets import application_to_row
 from job_tracker.store import Store
 
@@ -204,6 +211,70 @@ def test_dry_run_uses_cached_headers_when_gmail_is_absent(tmp_path):
     assert len(preview) == 1
     assert preview[0].skipped == ""
     assert preview[0].dry_run is True
+    store.close()
+
+
+def test_unusable_stored_contact_falls_back_to_the_thread(tmp_path):
+    tracked = Application(
+        company="Cedar Labs",
+        role="Web Developer",
+        status=Status.APPLIED,
+        date_applied=date(2026, 11, 1),
+        last_update=date(2026, 11, 20),
+        gmail_link="https://mail.google.com/mail/u/0/#all/t-sent",
+        thread_id="t-sent",
+        thread_ids=["t-sent"],
+        key="cedar labs||web developer",
+    )
+    store = Store(tmp_path / "fallback.sqlite")
+    store.save_contact(tracked.key, "no-reply@greenhouse.io")
+    store.save_message(
+        message(
+            id="sent1",
+            thread_id="t-sent",
+            from_addr="Alex Example <alex@example.com>",
+            to_addr="Hiring <jobs@cedar.example>",
+            date=dt("2026-11-20"),
+            label_ids=["SENT"],
+        )
+    )
+
+    class LiveThread:
+        def thread_reply_target(self, thread_id, owner_email="", relay_domains=""):
+            return "person@cedar.example", "<live@cedar.example>"
+
+    found, rfc = _recipient_for_draft(
+        tracked,
+        "no-reply@greenhouse.io",
+        LiveThread(),
+        "alex@example.com",
+        store,
+        "",
+    )
+    assert found == "person@cedar.example"
+    assert rfc == "<live@cedar.example>"
+    kept, _rfc = _recipient_for_draft(
+        tracked,
+        "riley@cedar.example",
+        LiveThread(),
+        "alex@example.com",
+        store,
+        "",
+    )
+    assert kept == "riley@cedar.example"
+
+    gmail = FakeGmail([])
+    created = run_followups(
+        Settings(owner_email="alex@example.com", sheet_id="sheet", followup_quiet_days=10),
+        dry_run=False,
+        today=TODAY,
+        gmail=gmail,
+        sheets=FakeSheets([list(SHEET_HEADERS), application_to_row(tracked, TODAY)]),
+        llm=StubLLM(),
+        store=store,
+    )
+    assert created[0].skipped == ""
+    assert gmail.drafts[0]["to"] == "jobs@cedar.example"
     store.close()
 
 
