@@ -14,6 +14,7 @@ from job_tracker.mail import (
     split_address,
 )
 from job_tracker.models import Classification, EmailMessage, RuleHints, Status
+from job_tracker.normalize import clean_company_candidate
 
 _INCOMPLETE = re.compile(
     "|".join(
@@ -355,6 +356,8 @@ _ATS_OR_BOARD_NAMES = {
     "haystackapp",
     "teamworkonline",
     "teamwork online",
+    "breezy mail",
+    "breezy",
 }
 
 _WEBMAIL_DOMAINS = {
@@ -427,15 +430,47 @@ def _looks_like_address(name: str) -> bool:
     return bool(re.match(r"^\d+\s+\w+", text) and re.search(r"\b[A-Z]{2}\b", text))
 
 
+def _looks_like_subject_or_fragment(text: str) -> bool:
+    lowered = text.lower()
+    if any(
+        phrase in lowered
+        for phrase in (
+            "further action",
+            "may be required",
+            "for your job",
+            "all rights reserved",
+            "(c)",
+            "©",
+        )
+    ):
+        return True
+    if text[:1].islower() and (text.lower().startswith(("our ", "your ", "we ", "i ")) or " " in text):
+        return True
+    return bool(re.search(r"\([^)]*$", text))
+
+
+def _is_domain_abbrev(name: str, email: EmailMessage | None) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    if not compact or " " in (name or "").strip() or len(compact) > 12:
+        return False
+    if email is None:
+        return len(compact) <= 8
+    domain = sender_domain(email.from_addr) or sender_domain(email.to_addr)
+    label = domain.split(".")[-2] if domain.count(".") >= 1 else domain
+    return compact == re.sub(r"[^a-z0-9]", "", label.lower())
+
+
 def _usable_company(name: str | None, email: EmailMessage | None = None) -> str | None:
-    company = clean_capture(name) if name else None
+    cleaned = clean_company_candidate(name) if name else ""
+    cleaned = re.sub(r"(?i)\s+(?:was|has been|is)\s+received\.?$", "", cleaned).strip()
+    company = clean_capture(cleaned) if cleaned else None
     if not company:
         return None
     lowered = company.lower().strip(" |")
     compact = re.sub(r"[^a-z0-9]", "", lowered)
     if lowered in _GENERIC_COMPANY_WORDS or lowered in _ATS_OR_BOARD_NAMES or compact in _ATS_OR_BOARD_NAMES:
         return None
-    if "@" in company or _looks_like_address(company):
+    if "@" in company or _looks_like_address(company) or _looks_like_subject_or_fragment(company):
         return None
     if email is not None:
         display, _addr = split_address(email.from_addr)
@@ -539,7 +574,7 @@ def _company_from_icims_host(domain: str) -> str | None:
 def fill_company(email: EmailMessage, current: str | None = None, owner_email: str = "") -> str | None:
     """Employer from the label, subject, sender, signature, or a non-board domain."""
     found = _usable_company(current, email)
-    if found:
+    if found and not _is_domain_abbrev(found, email):
         return found
     if is_owner_sent(email, owner_email):
         display, _addr = split_address(email.to_addr)
@@ -556,9 +591,12 @@ def fill_company(email: EmailMessage, current: str | None = None, owner_email: s
         or _safe_display_company(email)
         or _company_from_signature(email.body, display_name)
         or _company_from_icims_host(sender_domain(email.from_addr))
+        or _usable_company(_generic_company(email.subject, email.body), email)
     )
     if named:
         return named
+    if found:
+        return found
     status, _reason = detect_message_status(email)
     if status is None and not looks_like_job_email(email):
         return None
@@ -581,7 +619,12 @@ def decide_without_model(
     if decision.action == "skip":
         return decision
     hints = decision.hints
-    filled = fill_company(email, hints.company, owner_email) or _usable_company(thread_company)
+    filled = fill_company(email, hints.company, owner_email)
+    thread_named = _usable_company(thread_company)
+    if thread_named and (not filled or _is_domain_abbrev(filled, email)):
+        filled = thread_named
+    elif not filled:
+        filled = thread_named
     if filled:
         hints = hints.model_copy(update={"company": filled})
     if thread_role and not hints.role:
@@ -747,7 +790,8 @@ def _search_company(pattern: str, text: str) -> str | None:
     match = re.search(pattern, text)
     if not match:
         return None
-    company = _usable_company(clean_capture(match.group(1)))
+    captured = re.sub(r"(?i)\s+(?:was|has been|is)\s+received\.?$", "", match.group(1)).strip()
+    company = _usable_company(clean_capture(captured))
     if not company or company.lower() in _NOT_A_COMPANY:
         return None
     return company

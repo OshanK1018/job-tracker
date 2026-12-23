@@ -76,8 +76,18 @@ def noise_reason(email: EmailMessage) -> str:
     ):
         return "ZipRecruiter suggestion"
 
-    indeed_match = "could be a great match" in blob and "submit a quick application" in blob
-    if domain.endswith("indeed.com") and indeed_match:
+    indeed_host = domain.endswith("indeed.com") or domain.endswith("match.indeed.com")
+    indeed_invite = any(
+        phrase in blob
+        for phrase in (
+            "could be a great match",
+            "invitation to apply",
+            "invited to apply",
+            "know you are interested",
+            "know you're interested",
+        )
+    )
+    if indeed_host and indeed_invite and "interview" not in blob and not _confirmed_application(blob):
         return "Indeed suggestion"
 
     if domain.endswith("linkedin.com") and any(
@@ -117,6 +127,10 @@ def noise_reason(email: EmailMessage) -> str:
             "welcome to linkedin",
             "welcome to handshake",
             "welcome to the board",
+            "welcome to teamwork",
+            "welcome to ihire",
+            "earn your degree",
+            "degree program",
         )
     ):
         return "Welcome, digest, or onboarding"

@@ -976,9 +976,12 @@ def _weaker_than_existing(label: Classification | None, decided: Classification)
 
 def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncStats) -> SyncStats:
     """Label only the pending queue. Existing confident labels are left alone."""
+    from job_tracker.filters import exclusion_reason
     from job_tracker.models import Status
+    from job_tracker.quality import pre_claude_skip
     from job_tracker.rules import decide_without_model
 
+    denylist = parse_deny_domains(settings.deny_domains)
     pending_ids = {email.id for email, _label in pending}
     labels = store.list_classifications(LOGIC_VERSION)
     # Unlabeled mail that the rules can now decide is part of the backlog even
@@ -1008,6 +1011,14 @@ def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncS
 
     undecided: list[tuple[EmailMessage, Classification | None]] = []
     for email, label in candidates:
+        excluded, _why = exclusion_reason(email)
+        blocked = bool(excluded or pre_claude_skip(email, denylist))
+        if blocked:
+            # Denylist and exclusion skips stay excluded. Do not rewrite them.
+            if label is None:
+                _save_skip(store, email, "denylist")
+                stats.excluded += 1
+            continue
         locked = label is not None and label.method == "llm"
         if locked and label.is_application is True:
             continue

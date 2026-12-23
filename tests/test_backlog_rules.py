@@ -981,3 +981,225 @@ def test_rules_only_does_not_overwrite_a_claude_interview(tmp_path):
     assert saved.status == Status.INTERVIEW
     assert saved.method == "llm"
     store.close()
+
+
+def test_board_confirmations_stay_and_board_promos_are_excluded():
+    confirm = message(
+        from_addr="Teamwork Online <jobs@teamworkonline.com>",
+        subject="Application received",
+        body="Thank you for applying. We received your application for Coordinator at Northwind Sports.",
+    )
+    ihire = message(
+        from_addr="iHire <noreply@ihirehealthcare.example>",
+        subject="Thank you for applying",
+        body="Thank you for applying to Harbor Health. We received your application.",
+    )
+    # Real confirmations from board/ATS hosts are applications.
+    teamwork_host = message(
+        from_addr="Northwind Sports <jobs@teamworkonline.com>",
+        subject="Thank you for applying",
+        body="Thank you for applying. We received your application.",
+    )
+    ihire_host = message(
+        from_addr="Harbor Health <noreply@ihire.com>",
+        subject="Application received",
+        body="Thank you for applying to Harbor Health. We received your application.",
+    )
+    welcome = message(
+        from_addr="Teamwork Online <news@teamworkonline.com>",
+        subject="Welcome to Teamwork Online",
+        body="Welcome to Teamwork Online. Career fair this Friday.",
+    )
+    degree = message(
+        from_addr="iHire <news@ihire.com>",
+        subject="Earn your degree",
+        body="Earn your degree with this program.",
+    )
+    assert pre_claude_skip(teamwork_host, set(DEFAULT_DENY_DOMAINS)) == ""
+    assert pre_claude_skip(ihire_host, set(DEFAULT_DENY_DOMAINS)) == ""
+    assert not is_excluded(teamwork_host)
+    assert not is_excluded(ihire_host)
+    kept = prepare_pairs(
+        [
+            (
+                teamwork_host,
+                classification(company="Northwind Sports", status=Status.APPLIED, method="rules"),
+            ),
+            (ihire_host, classification(company="Harbor Health", status=Status.APPLIED, method="rules")),
+        ],
+        set(DEFAULT_DENY_DOMAINS),
+    )
+    assert {result.company for _email, result in kept} == {"Northwind Sports", "Harbor Health"}
+    assert is_excluded(welcome) or pre_claude_skip(welcome, set(DEFAULT_DENY_DOMAINS))
+    assert is_excluded(degree) or pre_claude_skip(degree, set(DEFAULT_DENY_DOMAINS))
+    assert confirm.body
+    assert ihire.body
+
+
+def test_company_extraction_rejects_copyright_subjects_and_fragments():
+    from job_tracker.rules import decide_without_model, fill_company
+
+    assert sanitize_company("(c)2026 Northwind Labs, Inc. All rights reserved.") == "Northwind Labs, Inc"
+    assert sanitize_company("© 2026 Northwind Labs, Inc. All rights reserved.") == "Northwind Labs, Inc"
+    assert sanitize_company("Further Action May Be Required For Your Job") is None
+    assert sanitize_company("Reminder: Your Harbor Health video") == "Harbor Health"
+    assert sanitize_company("Your Harbor Health video") == "Harbor Health"
+    assert sanitize_company("our Technical Support Analyst (Thu") is None
+
+    reminder = message(
+        id="rem",
+        thread_id="t-job",
+        from_addr="Harbor Health <jobs@harborhealth.example>",
+        subject="Further Action May Be Required For Your Job",
+        body="Please complete the assessment for your application.",
+    )
+    decided = decide_without_model(reminder)
+    assert decided.classification is not None
+    assert decided.classification.company == "Harbor Health"
+    assert decided.classification.status == Status.NEEDS_ACTION
+    assert fill_company(reminder, "Further Action May Be Required For Your Job") == "Harbor Health"
+
+    invite = decide_without_model(
+        message(
+            from_addr="Harbor Health <jobs@harborhealth.example>",
+            subject="Your Harbor Health video interview",
+            body="Please join your video interview on Tuesday.",
+        )
+    )
+    reminder_video = decide_without_model(
+        message(
+            id="rem-video",
+            thread_id="t-video",
+            from_addr="Harbor Health <jobs@harborhealth.example>",
+            subject="Reminder: Your Harbor Health video",
+            body="This is a reminder about your video interview.",
+        )
+    )
+    assert invite.classification is not None
+    assert reminder_video.classification is not None
+    assert invite.classification.company == "Harbor Health"
+    assert reminder_video.classification.company == "Harbor Health"
+
+
+def test_invisible_characters_are_stripped_and_breezy_mail_is_a_platform():
+    assert sanitize_company("Northwind\u200b Labs") == "Northwind Labs"
+    assert sanitize_company("Harbor\ufeff Health") == "Harbor Health"
+    assert sanitize_company("Breezy Mail") is None
+    company, source = resolve_company_and_source(
+        message(
+            from_addr="Breezy Mail <jobs@breezy.hr>",
+            subject="Your application",
+            body="Your application to Oakwood Dental Arts was received.",
+        ),
+        "Breezy Mail",
+        "Email",
+    )
+    assert company == "Oakwood Dental Arts"
+    assert source == "Breezy HR"
+
+
+def test_domain_abbreviations_and_person_at_org_do_not_become_companies():
+    from job_tracker.rules import fill_company
+
+    assert sanitize_company("Alex at Acme") == "Acme"
+    person = fill_company(
+        message(
+            from_addr="Alex at Acme <alex@acme.example>",
+            subject="Update",
+            body="We received your application.",
+        )
+    )
+    assert person == "Acme"
+    full = fill_company(
+        message(
+            from_addr="Careers <jobs@cfsny.example>",
+            subject="Update",
+            body="Your application to The Center for Family Support was received.",
+        ),
+        "Cfsny",
+    )
+    assert full == "The Center for Family Support"
+    kept = prepare_pairs(
+        [
+            (
+                message(
+                    from_addr="Careers <jobs@cfsny.example>",
+                    subject="Update",
+                    body="Your application to The Center for Family Support was received.",
+                ),
+                classification(company="Cfsny", role="Aide", method="llm"),
+            )
+        ],
+        set(),
+    )
+    assert kept[0][1].company == "The Center for Family Support"
+
+
+def test_rules_only_does_not_flip_denylist_skips_into_applications(tmp_path):
+    retail = message(
+        id="retail",
+        from_addr="Deals <news@target.com>",
+        subject="Your account",
+        body="Please complete your profile. Action required to verify your account.",
+    )
+    store = Store(tmp_path / "deny.sqlite")
+    store.save_message(retail)
+    store.save_classification(
+        retail.id,
+        classification(
+            company=None,
+            role=None,
+            status=Status.APPLIED,
+            reason="denylist",
+            method="rules",
+            is_application=False,
+        ),
+        LOGIC_VERSION,
+    )
+    settings = Settings(database_path=tmp_path / "deny.sqlite", anthropic_api_key="")
+    run_classify_ambiguous(settings, yes=False, rules_only=True, store=store)
+    saved = store.get_classification(retail.id, LOGIC_VERSION)
+    assert saved is not None
+    assert saved.is_application is False
+    assert saved.reason == "denylist"
+    kept = prepare_pairs([(retail, saved)], set(DEFAULT_DENY_DOMAINS))
+    assert kept == []
+    store.close()
+
+
+def test_indeed_match_invitations_with_old_needs_action_labels_are_dropped():
+    invite = message(
+        id="indeed-invite",
+        from_addr="Indeed <noreply@indeed.com>",
+        subject="Invitation to apply",
+        body="You're invited to apply. Let the employer know you are interested.",
+    )
+    match = message(
+        id="indeed-match",
+        thread_id="t-match",
+        from_addr="Indeed <noreply@match.indeed.com>",
+        subject="A role for you",
+        body="This role could be a great match. Let Northwind Labs know you are interested.",
+    )
+    old = classification(
+        company="Northwind Labs",
+        role="Nurse",
+        status=Status.NEEDS_ACTION,
+        method="llm",
+        is_application=None,
+    )
+    kept = prepare_pairs([(invite, old), (match, old)], set(DEFAULT_DENY_DOMAINS))
+    assert kept == []
+    real = message(
+        id="indeed-real",
+        thread_id="t-real-indeed",
+        from_addr="Indeed <noreply@indeed.com>",
+        subject="Indeed Application: Nurse",
+        body="Company: Harborline Systems\nYour application was sent.",
+    )
+    kept_real = prepare_pairs(
+        [(real, classification(company="Harborline Systems", role="Nurse", method="llm"))],
+        set(DEFAULT_DENY_DOMAINS),
+    )
+    assert len(kept_real) == 1
+    assert kept_real[0][1].company == "Harborline Systems"
