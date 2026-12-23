@@ -20,6 +20,19 @@ MODEL_PRICES_PER_MILLION = {
 }
 
 
+def rates_for_model(
+    model: str,
+    input_override: float | None = None,
+    output_override: float | None = None,
+) -> tuple[float, float]:
+    """Table price for the configured model. An explicit override wins."""
+    table = MODEL_PRICES_PER_MILLION.get(model, (2.0, 10.0))
+    return (
+        table[0] if input_override is None else input_override,
+        table[1] if output_override is None else output_override,
+    )
+
+
 def price_usd(input_tokens: int, output_tokens: int, input_rate: float, output_rate: float) -> float:
     return (input_tokens / 1_000_000) * input_rate + (output_tokens / 1_000_000) * output_rate
 
@@ -42,20 +55,14 @@ class SpendLedger:
         sheet_total: float = 0,
         on_total=None,
     ):
-        table = MODEL_PRICES_PER_MILLION.get(settings.anthropic_model, (2.0, 10.0))
         self.store = store
         self.command = command
         self.today = today
         self.model = settings.anthropic_model
-        self.input_rate = (
-            settings.anthropic_input_usd_per_mtok
-            if settings.anthropic_input_usd_per_mtok is not None
-            else table[0]
-        )
-        self.output_rate = (
-            settings.anthropic_output_usd_per_mtok
-            if settings.anthropic_output_usd_per_mtok is not None
-            else table[1]
+        self.input_rate, self.output_rate = rates_for_model(
+            settings.anthropic_model,
+            settings.anthropic_input_usd_per_mtok,
+            settings.anthropic_output_usd_per_mtok,
         )
         self.max_run = settings.anthropic_max_usd_per_run
         self.max_total = settings.anthropic_max_usd_total

@@ -15,6 +15,28 @@ from job_tracker.mail import (
 )
 from job_tracker.models import Classification, EmailMessage, RuleHints, Status
 
+_INCOMPLETE = re.compile(
+    "|".join(
+        [
+            r"application (?:is|was|remains) (?:still )?incomplete",
+            r"application is not complete",
+            r"started your application",
+            r"finish your application",
+            r"complete your application",
+            r"complete the application",
+            r"have not finished your application",
+            r"haven(?:'|’)t finished your application",
+            r"has not been submitted",
+            r"hasn(?:'|’)t been submitted",
+            r"application was not submitted",
+            r"not yet been submitted",
+            r"not yet submitted",
+            r"pick up where you left off",
+        ]
+    ),
+    re.IGNORECASE,
+)
+
 _REJECTION = re.compile(
     "|".join(
         [
@@ -34,6 +56,12 @@ _REJECTION = re.compile(
             r"no longer (?:be )?under consideration",
             r"not under consideration",
             r"not selected",
+            r"wasn(?:'|’)t the right fit",
+            r"was not the right fit",
+            r"not the right fit",
+            r"unable to review your application",
+            r"successful in filling (?:our|the) (?:role|position)",
+            r"successfully filled (?:our|the) (?:role|position)",
             r"application was unsuccessful",
             r"application has been unsuccessful",
             r"regret to inform",
@@ -55,6 +83,12 @@ _REJECTION = re.compile(
     re.IGNORECASE,
 )
 
+# "if you are not selected" is a condition, not a decision.
+_CONDITIONAL_REJECTION = re.compile(
+    r"if you (?:are|were|aren(?:'|’)t|are not|'re|’re)\s*$",
+    re.IGNORECASE,
+)
+
 _INTERVIEW = re.compile(
     "|".join(
         [
@@ -62,7 +96,7 @@ _INTERVIEW = re.compile(
             r"like to (?:schedule|arrange|set up) (?:an |a )?(?:interview|phone screen|call|chat)",
             r"schedule (?:an |a )?(?:interview|phone screen)",
             r"your interview (?:is|has been) (?:scheduled|confirmed)",
-            r"phone screen",
+            r"phone screen(?:ing)?",
             r"technical interview",
             r"on-?site interview",
             r"next round",
@@ -98,8 +132,10 @@ _APPLIED = re.compile(
             r"received your application",
             r"application was submitted",
             r"successfully submitted",
-            r"thanks for applying",
-            r"thank you for applying",
+            r"submitted successfully",
+            r"has been received",
+            r"was viewed",
+            r"received your resume",
             r"we(?:'|’)ll contact you if",
             r"we will contact you if",
             r"if there(?:'|’)s a match",
@@ -149,10 +185,25 @@ class RouteDecision(BaseModel):
     skip_reason: str = ""
 
 
+def _rejection_match(text: str) -> re.Match[str] | None:
+    for match in _REJECTION.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        if _CONDITIONAL_REJECTION.search(prefix):
+            continue
+        return match
+    return None
+
+
 def detect_body_status(body: str) -> tuple[Status | None, str]:
-    """Status comes from the body. A friendly subject is not evidence."""
+    """Status comes from the body. A friendly subject is not evidence.
+
+    An unfinished application is needs_action even when later sentences sound
+    like a rejection. A conditional "if you are not selected" is not a decision.
+    """
     text = body or ""
-    if match := _REJECTION.search(text):
+    if match := _INCOMPLETE.search(text):
+        return Status.NEEDS_ACTION, f"Body says “{match.group(0)}”."
+    if match := _rejection_match(text):
         return Status.REJECTED, f"Body says “{match.group(0)}”."
     if match := _INTERVIEW.search(text):
         return Status.INTERVIEW, f"Body says “{match.group(0)}”."
@@ -161,6 +212,36 @@ def detect_body_status(body: str) -> tuple[Status | None, str]:
     if match := _APPLIED.search(text):
         return Status.APPLIED, f"Body says “{match.group(0)}”."
     return None, ""
+
+
+def _rules_label(hints: RuleHints, status: Status, reason: str) -> Classification:
+    return Classification(
+        company=hints.company,
+        role=hints.role,
+        status=status,
+        confidence=0.9,
+        reason=reason,
+        method="rules",
+        source=hints.source or "Email",
+        is_application=True,
+    )
+
+
+def offline_classification(email: EmailMessage, hints: RuleHints) -> Classification | None:
+    """A confident rules label, or None when the message must stay out of the sheet."""
+    status = hints.body_status
+    reason = hints.body_reason
+    if status is None:
+        status, reason = detect_body_status(email.body)
+    if status is not None and hints.company:
+        return _rules_label(hints, status, reason or "Body status from local rules.")
+    if hints.high_confidence and hints.company and not hints.requires_llm and status is None:
+        return _rules_label(
+            hints,
+            Status.APPLIED,
+            hints.template_reason or "Matched a confirmation template.",
+        )
+    return None
 
 
 def looks_like_job_email(email: EmailMessage) -> bool:
@@ -173,6 +254,51 @@ def is_ambiguous_subject(subject: str) -> bool:
     return any(phrase in text for phrase in _AMBIGUOUS_SUBJECTS)
 
 
+def _safe_display_company(email: EmailMessage) -> str | None:
+    """Employer from the From display name. A person or a bare city label is not one."""
+    display, _addr = split_address(email.from_addr)
+    company = clean_capture(display)
+    if not company:
+        return None
+    generic = {
+        "jobs",
+        "careers",
+        "hiring",
+        "no reply",
+        "noreply",
+        "notifications",
+        "recruiting",
+        "nyc",
+        "the",
+    }
+    if company.lower() in generic or "@" in company:
+        return None
+    words = company.split()
+    if len(words) == 2 and all(re.fullmatch(r"[A-Z][a-z]+", word) for word in words):
+        return None
+    return company
+
+
+def decide_without_model(email: EmailMessage, owner_email: str = "") -> RouteDecision:
+    """Rules decision for the Claude queue. Does not call a model.
+
+    A clear body status is enough when the employer can be read from the
+    message. Sent mail uses the subject, a Company line, or the recipient.
+    """
+    decision = route_email(email, owner_email)
+    if decision.action != "llm":
+        return decision
+    hints = decision.hints
+    if not hints.company:
+        filled = _safe_display_company(email)
+        if filled:
+            hints = hints.model_copy(update={"company": filled})
+    decided = offline_classification(email, hints)
+    if decided is None:
+        return RouteDecision(action="llm", hints=hints)
+    return RouteDecision(action="rules", hints=hints, classification=decided)
+
+
 def route_email(email: EmailMessage, owner_email: str = "") -> RouteDecision:
     excluded, why = exclusion_reason(email)
     if excluded:
@@ -181,9 +307,23 @@ def route_email(email: EmailMessage, owner_email: str = "") -> RouteDecision:
     extracted = extract_fields(email, owner_email=owner_email)
     body_status, body_reason = detect_body_status(email.body)
     hints = extracted.model_copy(update={"body_status": body_status, "body_reason": body_reason})
+    if body_status is not None and not hints.company:
+        display, _addr = split_address(email.from_addr)
+        display_company = clean_capture(display)
+        generic = {"jobs", "careers", "hiring", "no reply", "noreply", "notifications", "recruiting"}
+        if display_company and display_company.lower() not in generic:
+            hints = hints.model_copy(update={"company": display_company})
 
-    conflict = body_status in {Status.REJECTED, Status.INTERVIEW, Status.NEEDS_ACTION}
-    if hints.high_confidence and hints.company and not conflict and not hints.requires_llm:
+    # A clear body status decides Workday, Greenhouse, and everyone else.
+    # requires_llm only remains when the body does not say which status it is.
+    if body_status is not None and hints.company:
+        return RouteDecision(
+            action="rules",
+            hints=hints,
+            classification=_rules_label(hints, body_status, body_reason or hints.template_reason),
+        )
+
+    if hints.high_confidence and hints.company and not hints.requires_llm:
         return RouteDecision(
             action="rules",
             hints=hints,
@@ -195,6 +335,7 @@ def route_email(email: EmailMessage, owner_email: str = "") -> RouteDecision:
                 reason=hints.template_reason or "Matched a confirmation template.",
                 method="rules",
                 source=hints.source or "Email",
+                is_application=True,
             ),
         )
 
@@ -206,9 +347,9 @@ def route_email(email: EmailMessage, owner_email: str = "") -> RouteDecision:
 
 def extract_fields(email: EmailMessage, owner_email: str = "") -> RuleHints:
     if is_owner_sent(email, owner_email):
-        sent = _extract_sent(email)
-        if sent is not None:
-            return sent
+        # Never read a cover letter for the employer. Starbucks in the prose
+        # is not the company on the To line.
+        return _extract_sent(email)
 
     domain = sender_domain(email.from_addr)
     subject = bare_subject(email.subject)
@@ -423,22 +564,36 @@ def _ats_hint(source: str, from_addr: str, subject: str, body: str) -> RuleHints
     )
 
 
-def _extract_sent(email: EmailMessage) -> RuleHints | None:
-    match = _SENT_SUBJECT.match(bare_subject(email.subject))
-    if not match:
-        return None
-    role = clean_capture(match.group(1))
-    # Group 2 is the applicant's own name, not the employer.
+def _extract_sent(email: EmailMessage) -> RuleHints:
+    subject = bare_subject(email.subject)
+    match = _SENT_SUBJECT.match(subject)
+    role = clean_capture(match.group(1)) if match else None
+    # Group 2 of the subject pattern is the applicant's own name, not the employer.
     company = _company_line(email.body)
+    if not company:
+        applied = re.search(r"(?i)^application for\s+(.+?)\s+at\s+(.+)$", subject)
+        if applied:
+            role = role or clean_capture(applied.group(1))
+            company = clean_capture(applied.group(2))
     if not company:
         display, _addr = split_address(email.to_addr)
         company = clean_capture(display)
+        _display, addr = split_address(email.to_addr)
+        local = addr.split("@", 1)[0].lower() if "@" in addr else ""
+        generic_mailbox = local in {"jobs", "careers", "hiring", "hr", "info", "recruiting", "talent"}
+        person = (
+            bool(company)
+            and len(company.split()) == 2
+            and all(re.fullmatch(r"[A-Z][a-z]+", word) for word in company.split())
+        )
+        if company and (re.search(r"\S+@\S+\.\S+", company) or (person and not generic_mailbox)):
+            company = None
     return RuleHints(
         company=company,
         role=role,
         source="Sent",
-        high_confidence=bool(role and company),
-        template_reason="Sent mail “{role} application — {name}”.",
+        high_confidence=bool(company),
+        template_reason="Sent mail. Employer from the subject, a Company line, or the recipient.",
     )
 
 

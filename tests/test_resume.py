@@ -17,10 +17,7 @@ def _greenhouse(message_id: str):
         thread_id="t-" + message_id,
         from_addr="no-reply@us.greenhouse-mail.io",
         subject="Thank you for applying",
-        body=(
-            "Thank you for applying to the role at Cedar & Pine. "
-            "Unfortunately, we have decided to move forward with other candidates."
-        ),
+        body="Thank you for your interest in Cedar & Pine. We will be in touch about the materials.",
     )
 
 

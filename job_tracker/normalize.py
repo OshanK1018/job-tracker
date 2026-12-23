@@ -2,7 +2,15 @@ import re
 
 from job_tracker.constants import MISSING_ROLE
 
-_COMPANY_SUFFIX = re.compile(r"\b(incorporated|inc|llc|ltd|limited|corp|corporation|company|co|plc)\b")
+_COMPANY_SUFFIX = re.compile(r"\b(incorporated|inc|llc|llp|ltd|limited|corp|corporation|company|co|plc|lp)\b")
+# Trailing words that do not make a second employer. "Insurance" is not in
+# this list: Mercury and Mercury Insurance are different companies.
+_TRAILING_ORG = (
+    "staffing group",
+    "health system",
+    "consulting",
+    "foundation",
+)
 _ATS_SUFFIX = re.compile(
     r"(?i)\s*@\s*(?:icims|greenhouse|lever|workday|myworkday|taleo|bamboohr|jazzhr|applytojob|"
     r"ashby|jobvite|workable|smartrecruiters|ukg|paylocity|successfactors|ultipro|careerplug)\b.*$"
@@ -13,13 +21,38 @@ _RECRUITING_TEAM_DISPLAY = re.compile(
     r"(?i)^(?:the\s+)?(.+?)\s+(?:recruitment|recruiting|talent acquisition)\s+team$"
 )
 
-# Abbreviations that are the same employer. Roles stay on their own rows.
+# Abbreviations and spelling variants that are the same employer.
+# Roles stay on their own rows. Keys are the output of _company_key plus the
+# trailing-organization trim below.
 _COMPANY_ALIASES = {
     "mta": "metropolitan transportation authority",
+    "mta new york city transit": "metropolitan transportation authority",
+    "astoncarter": "aston carter",
+    "jennifertemps": "jennifer temps",
+    "rentquestnyc": "rent quest nyc",
+    "nyu langone": "nyu langone health",
+    "nyu langone health system": "nyu langone health",
+    "nyu langone hospitals": "nyu langone health",
+    "center for family support": "center for family support",
+    "center for family support cfs": "center for family support",
+    "the center for family support": "center for family support",
+    "the center for family support cfs": "center for family support",
 }
 
 _CANONICAL_COMPANY = {
     "metropolitan transportation authority": "Metropolitan Transportation Authority",
+    "aston carter": "Aston Carter",
+    "jennifer temps": "Jennifer Temps",
+    "rent quest nyc": "Rent Quest NYC",
+    "nyu langone health": "NYU Langone Health",
+    "center for family support": "The Center for Family Support",
+    "compu vision": "Compu-Vision",
+    "beacon hill": "Beacon Hill",
+    "orsero group": "Orsero Group",
+    "trexquant investment": "Trexquant Investment",
+    "tunnel to towers": "Tunnel to Towers",
+    "city of new york": "City of New York",
+    "oakwood dental arts": "Oakwood Dental Arts",
 }
 
 
@@ -38,12 +71,20 @@ def normalize_company(name: str) -> str:
     team = _RECRUITING_TEAM.match(text)
     if team:
         text = team.group(1).strip()
+    if text.startswith("the "):
+        text = text[4:]
+    for phrase in _TRAILING_ORG:
+        if text.endswith(" " + phrase):
+            text = text[: -(len(phrase) + 1)].strip()
+    if text.startswith("gruppo "):
+        text = f"{text[len('gruppo ') :]} group"
     return _COMPANY_ALIASES.get(text, text)
 
 
 def company_display_name(name: str) -> str:
     """Prefer the employer over an abbreviation or a recruiting-team label."""
-    stripped = strip_ats_suffix(name.strip())
+    stripped = strip_ats_suffix(name.strip()).strip(" \t\"'`“”‘’*")
+    stripped = re.sub(r"^[\s\"'`“”‘’*]+", "", stripped)
     team = _RECRUITING_TEAM_DISPLAY.match(stripped)
     if team:
         stripped = team.group(1).strip()

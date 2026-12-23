@@ -440,7 +440,7 @@ def test_unknown_board_fold_is_exact_and_keeps_a_rejection():
     assert mercury.status == Status.REJECTED
     assert "t2" in mercury.thread_ids
     assert ("Mercury", "") not in by_role
-    langone = by_role[("NYU Langone", "Registered Nurse")]
+    langone = by_role[("NYU Langone Health", "Registered Nurse")]
     assert langone.status == Status.INTERVIEW
     assert "t4" in langone.thread_ids
     zip_row = by_role[("Unknown (ZipRecruiter)", "Warehouse Associate")]

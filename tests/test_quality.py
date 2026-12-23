@@ -567,7 +567,7 @@ def test_surveys_are_dropped_and_a_webmail_person_is_not_the_company():
         [(bare, classification(company="Alex Example", role="Web Developer"))],
         set(),
     )
-    assert pairs[0][1].company == "Unknown"
+    assert pairs == []
 
 
 def test_ats_prefix_is_not_the_employer_and_role_keeps_parentheses():

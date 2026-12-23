@@ -25,7 +25,7 @@ from job_tracker.google_io import (
     build_llm,
     build_sheets_client,
 )
-from job_tracker.models import Classification, EmailMessage
+from job_tracker.models import Classification, EmailMessage, Status
 from job_tracker.quality import ambiguous_for_model, parse_deny_domains
 from job_tracker.rules import route_email
 from job_tracker.sheets import application_to_row, applications_from_sheet, copy_notes_onto, merge_sheet_rows
@@ -51,6 +51,7 @@ class SyncStats:
     followups_due: int = 0
     classified_budget: int = 0
     budget_stopped: bool = False
+    claude_unavailable: str = ""
     drops: dict[str, int] = field(default_factory=dict)
     status_counts: dict[str, int] = field(default_factory=dict)
 
@@ -97,6 +98,9 @@ def _copy_usage(stats: SyncStats, llm: LLMClient) -> None:
     budget = getattr(llm, "budget", None)
     if budget is not None and getattr(budget, "stopped", False):
         stats.budget_stopped = True
+    reason = getattr(llm, "unavailable_reason", "") or ""
+    if reason:
+        stats.claude_unavailable = reason
 
 
 def resolve_since(store: Store, today: date, initial_days: int, overlap_days: int) -> date:
@@ -188,8 +192,9 @@ def _retry_unlabeled(gmail, store: Store, consider, owner_email: str, denylist: 
         if decision.action == "skip":
             _save_skip(store, email, decision.skip_reason or "rules")
             continue
-        if decision.action == "llm":
-            consider(email, True)
+        # Rules-only decisions are saved here too, so a backlog outside the
+        # sync window does not wait on Claude.
+        consider(email, True)
     if refetch and hasattr(gmail, "get_messages"):
         gmail.get_messages(refetch, on_message=lambda message: consider(message, False))
 
@@ -260,7 +265,7 @@ def _classify_one(
         stats.excluded += 1
         return
     _count_method(stats, result.method)
-    if result.method == "budget":
+    if result.method == "budget" and result.is_application is not True:
         return
     pairs.append((email, result))
 
@@ -365,7 +370,7 @@ def build_sheet_update(
             stats.excluded += 1
             continue
         result = classify_email(email, store=store, llm=llm, owner_email=owner_email)
-        if result is None or result.method == "budget":
+        if result is None or (result.method == "budget" and result.is_application is not True):
             stats.excluded += 1
             if result is not None:
                 _count_method(stats, result.method)
@@ -657,6 +662,8 @@ def _run(
             )
             if len(pairs) == before:
                 return
+            if getattr(llm, "unavailable", False):
+                return
             note_fallback_streak(
                 pairs[-1][1].method,
                 limit=settings.fallback_abort_after,
@@ -895,11 +902,19 @@ def ambiguous_messages(
     return found
 
 
-def estimate_ambiguous_spend(count: int) -> tuple[int, int, float]:
+def estimate_ambiguous_spend(
+    count: int,
+    *,
+    model: str,
+    input_rate: float,
+    output_rate: float,
+) -> tuple[int, int, float]:
     """Rough per-call size: a truncated body plus a short tool response. Not a quote."""
+    from job_tracker.budget import price_usd
+
     input_tokens = count * 1500
     output_tokens = count * 200
-    usd = (input_tokens / 1_000_000) * 2 + (output_tokens / 1_000_000) * 10
+    usd = price_usd(input_tokens, output_tokens, input_rate, output_rate)
     return input_tokens, output_tokens, usd
 
 
@@ -948,13 +963,87 @@ def run_daily(
             store.close()
 
 
-def run_classify_ambiguous(settings: Settings, *, yes: bool, store: Store | None = None) -> SyncStats:
+def _weaker_than_existing(label: Classification | None, decided: Classification) -> bool:
+    """A Claude rejection or interview must not be replaced by a weaker status."""
+    if label is None or label.method != "llm":
+        return False
+    if label.status not in {Status.REJECTED, Status.INTERVIEW}:
+        return False
+    if decided.is_application is False:
+        return True
+    return decided.status not in {Status.REJECTED, Status.INTERVIEW}
+
+
+def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncStats) -> SyncStats:
+    """Label only the pending queue. Existing confident labels are left alone."""
+    from job_tracker.models import Status
+    from job_tracker.rules import decide_without_model
+
+    pending_ids = {email.id for email, _label in pending}
+    labels = store.list_classifications(LOGIC_VERSION)
+    # Unlabeled mail that the rules can now decide is part of the backlog even
+    # when it is no longer in the Claude estimate.
+    candidates: list[tuple[EmailMessage, Classification | None]] = list(pending)
+    for email in store.list_messages():
+        if email.id in pending_ids or email.id in labels or not email.body:
+            continue
+        candidates.append((email, None))
+
+    for email, label in candidates:
+        if label is not None and label.is_application is not None:
+            continue
+        locked = label is not None and label.method == "llm"
+        if locked and label.status in {Status.REJECTED, Status.INTERVIEW}:
+            # Keep the Claude decision. Rules may fill a missing company only
+            # when they agree on the same status.
+            decision = decide_without_model(email, settings.owner_email)
+            if (
+                decision.action == "rules"
+                and decision.classification is not None
+                and decision.classification.status == label.status
+                and not label.company
+                and decision.classification.company
+            ):
+                store.save_classification(
+                    email.id,
+                    label.model_copy(update={"company": decision.classification.company}),
+                    LOGIC_VERSION,
+                )
+            continue
+        decision = decide_without_model(email, settings.owner_email)
+        if decision.action == "rules" and decision.classification is not None:
+            if _weaker_than_existing(label, decision.classification):
+                stats.classified_fallback += 1
+                continue
+            decided = decision.classification
+            if label is not None and label.role and not decided.role:
+                decided = decided.model_copy(update={"role": label.role})
+            store.save_classification(email.id, decided, LOGIC_VERSION)
+            stats.classified_rules += 1
+            continue
+        if decision.action == "skip" and label is None:
+            _save_skip(store, email, decision.skip_reason or "rules")
+            stats.excluded += 1
+            continue
+        stats.classified_fallback += 1
+    return stats
+
+
+def run_classify_ambiguous(
+    settings: Settings,
+    *,
+    yes: bool,
+    rules_only: bool = False,
+    store: Store | None = None,
+) -> SyncStats:
     own_store = store is None
     store = store or open_store(settings)
     try:
         denylist = parse_deny_domains(settings.deny_domains)
-        pending = ambiguous_messages(store, denylist)
+        pending = ambiguous_messages(store, denylist, owner_email=settings.owner_email)
         stats = SyncStats()
+        if rules_only:
+            return _classify_rules_only(store, settings, pending, stats)
         if not yes:
             return stats
         if not settings.anthropic_api_key:

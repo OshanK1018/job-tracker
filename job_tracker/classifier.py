@@ -2,7 +2,7 @@ from typing import Protocol
 
 from job_tracker.config import DEFAULT_ANTHROPIC_MODEL
 from job_tracker.constants import LOGIC_VERSION, MAX_BODY_CHARS
-from job_tracker.errors import ClassificationError
+from job_tracker.errors import ClassificationError, JobTrackerError
 from job_tracker.models import Classification, EmailMessage, RuleHints, Status
 from job_tracker.rules import route_email
 from job_tracker.store import Store
@@ -182,6 +182,10 @@ class ModelRequestError(ClassificationError):
     """The model id or request shape was rejected. Do not fall back or retry."""
 
 
+class ClaudeUnavailable(JobTrackerError):
+    """Credit or credentials failed. Do not call Claude again this run."""
+
+
 class BudgetStopped(Exception):
     """The next Claude call would cross a configured USD cap."""
 
@@ -209,9 +213,13 @@ class AnthropicClassifier:
         self._model = model
         self.usage = TokenUsage()
         self.budget = budget
+        self.unavailable = False
+        self.unavailable_reason = ""
 
     def classify(self, email: EmailMessage, hints: RuleHints) -> Classification:
         # No temperature/top_p/top_k: the SDK and current models reject them.
+        if self.unavailable:
+            return self._offline(email, hints)
         user = (
             "Call the record_classification tool exactly once. Do not answer with only prose.\n\n"
             + build_user_prompt(email, hints)
@@ -225,6 +233,8 @@ class AnthropicClassifier:
                 )
                 payload = tool_input(message, "record_classification")
                 classification = classification_from_payload(payload, hints)
+            except ClaudeUnavailable:
+                return self._offline(email, hints)
             except ModelRequestError:
                 raise
             except BudgetStopped:
@@ -234,19 +244,32 @@ class AnthropicClassifier:
             return apply_body_guard(email, classification)
         return apply_body_guard(email, rules_fallback(email, hints))
 
+    def _offline(self, email: EmailMessage, hints: RuleHints) -> Classification:
+        from job_tracker.rules import offline_classification
+
+        decided = offline_classification(email, hints)
+        if decided is not None:
+            return decided
+        return rules_fallback(email, hints)
+
     def _budget_label(self, email: EmailMessage, hints: RuleHints) -> Classification:
-        stopped = rules_fallback(email, hints)
+        from job_tracker.rules import offline_classification
+
+        decided = offline_classification(email, hints)
+        if decided is not None:
+            stopped = decided
+            reason = "Claude budget reached. " + decided.reason
+        else:
+            stopped = rules_fallback(email, hints)
+            reason = "Claude budget reached. The rules could not decide, so this message was not labeled."
         return apply_body_guard(
             email,
-            stopped.model_copy(
-                update={
-                    "method": "budget",
-                    "reason": "Claude budget reached. Status came from the body rules.",
-                }
-            ),
+            stopped.model_copy(update={"method": "budget", "reason": reason}),
         )
 
     def write_followup(self, prompt: str) -> tuple[str, str]:
+        if self.unavailable:
+            return followup_fallback(prompt)
         user = "Call the record_followup tool exactly once. Do not answer with only prose.\n\n" + prompt
         for _attempt in range(2):
             try:
@@ -262,6 +285,8 @@ class AnthropicClassifier:
                 if not subject:
                     subject = "Following up on my application"
                 return subject, body
+            except ClaudeUnavailable:
+                return followup_fallback(prompt)
             except ModelRequestError:
                 raise
             except BudgetStopped:
@@ -282,6 +307,11 @@ class AnthropicClassifier:
         except BudgetStopped:
             raise
         except Exception as exc:
+            unavailable = _unavailable_message(exc)
+            if unavailable:
+                self.unavailable = True
+                self.unavailable_reason = unavailable
+                raise ClaudeUnavailable(unavailable) from exc
             status = getattr(exc, "status_code", None)
             if status in {400, 404} or type(exc).__name__ in {"NotFoundError", "BadRequestError"}:
                 raise ModelRequestError(_model_error_message(exc, self._model)) from exc
@@ -312,9 +342,18 @@ def rules_fallback(email: EmailMessage, hints: RuleHints) -> Classification:
         status, reason = detect_body_status(email.body)
     if status is None:
         status = Status.NEEDS_ACTION
-        reason = "The model did not return a tool call, and the body had no decisive status."
-    else:
-        reason = reason or "Rules label; the model did not return a tool call."
+        reason = "The rules could not decide, so this message stays out of the sheet."
+        return Classification(
+            company=hints.company,
+            role=hints.role,
+            status=status,
+            confidence=0.0,
+            reason=reason,
+            method="fallback",
+            source=hints.source or "Email",
+            is_application=False,
+        )
+    reason = reason or "Rules label; the model did not return a tool call."
     return Classification(
         company=hints.company,
         role=hints.role,
@@ -323,6 +362,7 @@ def rules_fallback(email: EmailMessage, hints: RuleHints) -> Classification:
         reason=reason,
         method="fallback",
         source=hints.source or "Email",
+        is_application=True,
     )
 
 
@@ -349,6 +389,23 @@ def _prompt_field(prompt: str, label: str) -> str:
     for line in prompt.splitlines():
         if line.startswith(prefix):
             return line[len(prefix) :].strip()
+    return ""
+
+
+def _unavailable_message(exc: BaseException) -> str:
+    """Credit and auth failures are not a rejected model id."""
+    text = str(exc)
+    lowered = text.lower()
+    status = getattr(exc, "status_code", None)
+    name = type(exc).__name__
+    if "credit balance" in lowered or "too low to access the anthropic api" in lowered:
+        return (
+            "Anthropic credit balance is too low to access the API. "
+            "The run stopped calling Claude. Messages the rules can decide were labeled locally. "
+            "The rest stay out of the sheet."
+        )
+    if status in {401, 403} or name in {"AuthenticationError", "PermissionDeniedError"}:
+        return "Anthropic rejected the API credentials. The run stopped calling Claude."
     return ""
 
 

@@ -66,9 +66,10 @@ def test_thank_you_subject_rejection_body_is_rejected_and_cached(tmp_path):
     assert result is not None
     assert result.status == Status.REJECTED
     assert result.company == "Cedar & Pine"
-    assert llm.calls == 1
+    assert result.method == "rules"
+    assert llm.calls == 0
     classify_email(email, store=store, llm=llm)
-    assert llm.calls == 1
+    assert llm.calls == 0
     assert store.get_classification("gh-1", "not-this-version") is None
     assert store.get_classification("gh-1", LOGIC_VERSION) is not None
     store.close()
