@@ -174,7 +174,9 @@ def test_clear_phrases_are_decided_by_rules():
             body="Thank you for applying to the role at Cedar & Pine. We will review your application.",
         )
     )
-    assert vague.action == "llm"
+    assert vague.action == "rules"
+    assert vague.classification is not None
+    assert vague.classification.status == Status.APPLIED
 
 
 def test_sent_cover_letter_does_not_become_the_employer_and_a_reply_inherits_the_thread():
@@ -757,3 +759,225 @@ def test_person_names_and_junk_companies_are_not_employers():
     )
     assert is_excluded(onboard)
     assert sanitize_company("'@Home Therapy") == "@Home Therapy"
+
+
+def test_rules_only_labels_clear_mail_when_the_employer_is_not_in_the_body():
+    from job_tracker.rules import decide_without_model, detect_body_status
+
+    interview = message(
+        from_addr="Recruiting <noreply@careers.northwindlabs.example>",
+        subject="Northwind Labs Interview Confirmation",
+        body="Please join the scheduled call on Tuesday.",
+    )
+    decided = decide_without_model(interview)
+    assert decided.action == "rules"
+    assert decided.classification is not None
+    assert decided.classification.status == Status.INTERVIEW
+    assert decided.classification.company == "Northwind Labs"
+
+    video = decide_without_model(
+        message(
+            from_addr="Talent <talent@harborhealth.example>",
+            subject="Video interview invitation",
+            body="We would like to invite you to a video interview for the aide role.",
+        )
+    )
+    assert video.classification is not None
+    assert video.classification.status == Status.INTERVIEW
+    assert video.classification.company not in {None, "Video", "iCIMS", "Dayforce", "Talent"}
+
+    reminder = decide_without_model(
+        message(
+            from_addr="Harbor Health <jobs@harborhealth.example>",
+            subject="Interview reminder",
+            body="This is a reminder about your upcoming interview on Thursday.",
+        )
+    )
+    assert reminder.classification is not None
+    assert reminder.classification.status == Status.INTERVIEW
+    assert reminder.classification.company == "Harbor Health"
+
+    bank = decide_without_model(
+        message(
+            from_addr="Northwind Bank <careers@northwindbank.example>",
+            subject="Thank you for applying",
+            body="Thank you for applying. We received your application.",
+        )
+    )
+    assert bank.classification is not None
+    assert bank.classification.company == "Northwind Bank"
+    assert bank.classification.status == Status.APPLIED
+
+    rejected = decide_without_model(
+        message(
+            from_addr="Careers <careers@northwindbank.example>",
+            subject="Update on your application",
+            body="We regret to inform you that we will not be moving forward.",
+        )
+    )
+    assert rejected.classification is not None
+    assert rejected.classification.status == Status.REJECTED
+    assert rejected.classification.company not in {None, "Careers", "iCIMS"}
+
+    icims = decide_without_model(
+        message(
+            from_addr="Northwind Bank <donotreply@talent.icims.com>",
+            subject="Application received",
+            body="Thank you for applying. We received your application.",
+        )
+    )
+    assert icims.classification is not None
+    assert icims.classification.company == "Northwind Bank"
+
+    dayforce = decide_without_model(
+        message(
+            from_addr="Dayforce <noreply@dayforcehcm.com>",
+            subject="Application confirmation",
+            body="Thank you for applying to Harbor Health. Your application has been received.",
+        )
+    )
+    assert dayforce.classification is not None
+    assert dayforce.classification.company == "Harbor Health"
+    assert dayforce.classification.company != "Dayforce"
+
+    signature = decide_without_model(
+        message(
+            from_addr="Pat Lee <pat@harborhealth.example>",
+            subject="Update on your application",
+            body="We will not be moving forward.\n\nSincerely,\nPat Lee\nHarbor Health System\n",
+        )
+    )
+    assert signature.classification is not None
+    assert signature.classification.company == "Harbor Health System"
+    assert signature.classification.company != "Pat Lee"
+
+    footer = (
+        "Thank you for applying. We received your application. "
+        "Please reply to this email if you have questions."
+    )
+    assert detect_body_status(footer)[0] == Status.APPLIED
+    unsub = "We received your application. Please reply to unsubscribe."
+    assert detect_body_status(unsub)[0] == Status.APPLIED
+    assert detect_body_status("Please reply with your availability for a call.")[0] == Status.NEEDS_ACTION
+
+    bare_ats = decide_without_model(
+        message(
+            from_addr="iCIMS <donotreply@icims.com>",
+            subject="Thank you for applying",
+            body="Thank you for applying. We have received your application.",
+        )
+    )
+    assert bare_ats.classification is None or bare_ats.classification.company not in {
+        "iCIMS",
+        "Dayforce",
+        "Workday",
+        "Greenhouse",
+    }
+
+
+def test_rebuild_drops_junk_and_old_suggestion_labels_but_keeps_real_employers():
+    address = "100 Example Parkway Dr S, Hanover MD 21076 |"
+    assert sanitize_company(address) is None
+    assert sanitize_company("work") is None
+    assert sanitize_company("Haystackapp") is None
+    assert sanitize_company("Teamworkonline") is None
+    assert sanitize_company("iHireBanking Partners") is None
+    assert sanitize_company("@Home Therapy") == "@Home Therapy"
+    assert sanitize_company("Heartshare") == "Heartshare"
+
+    indeed = message(
+        id="indeed-suggest",
+        from_addr="Indeed <noreply@indeed.com>",
+        subject="A role you might like",
+        body="This role could be a great match.",
+    )
+    zip_row = message(
+        id="zip-suggest",
+        thread_id="t-zip",
+        from_addr="ZipRecruiter <no-reply@ziprecruiter.com>",
+        subject="An opening for you!",
+        body="We found an opening for you. Jobs recommended for you.",
+    )
+    haystack = message(
+        id="hay",
+        thread_id="t-hay",
+        from_addr="Haystack <hello@haystackapp.com>",
+        subject="Roles",
+        body="Haystack found roles for you.",
+    )
+    linkedin = message(
+        id="li",
+        thread_id="t-li",
+        from_addr="LinkedIn <news@linkedin.com>",
+        subject="Your posts",
+        body="See what's happening. Your posts got 12 views.",
+    )
+    real = message(
+        id="real",
+        thread_id="t-real",
+        from_addr="Heartshare <jobs@heartshare.example>",
+        subject="Next step",
+        body="Please complete the assessment for your application.",
+    )
+    old = classification(
+        company="Indeed",
+        role="Nurse",
+        status=Status.APPLIED,
+        method="llm",
+        is_application=None,
+    )
+    kept = prepare_pairs(
+        [
+            (indeed, old),
+            (zip_row, old),
+            (haystack, classification(company="Haystackapp", method="llm", is_application=None)),
+            (linkedin, classification(company="work", method="llm", is_application=None)),
+            (
+                real,
+                classification(
+                    company="Heartshare",
+                    role="Aide",
+                    status=Status.NEEDS_ACTION,
+                    method="llm",
+                    is_application=None,
+                ),
+            ),
+        ],
+        set(DEFAULT_DENY_DOMAINS),
+    )
+    companies = {result.company for _email, result in kept}
+    assert "Heartshare" in companies
+    assert "Indeed" not in companies
+    assert "Unknown (Indeed)" not in companies
+    assert "Haystackapp" not in companies
+    assert "work" not in companies
+    assert "ZipRecruiter" not in companies
+
+
+def test_rules_only_does_not_overwrite_a_claude_interview(tmp_path):
+    interview = message(
+        id="iv",
+        from_addr="Harbor Health <jobs@harborhealth.example>",
+        subject="Interview confirmation",
+        body="Your interview is scheduled for Tuesday.",
+    )
+    store = Store(tmp_path / "keep-interview.sqlite")
+    store.save_message(interview)
+    store.save_classification(
+        interview.id,
+        classification(
+            company="Harbor Health",
+            role="Aide",
+            status=Status.INTERVIEW,
+            method="llm",
+            confidence=0.8,
+        ),
+        LOGIC_VERSION,
+    )
+    settings = Settings(database_path=tmp_path / "keep-interview.sqlite", anthropic_api_key="")
+    run_classify_ambiguous(settings, yes=False, rules_only=True, store=store)
+    saved = store.get_classification(interview.id, LOGIC_VERSION)
+    assert saved is not None
+    assert saved.status == Status.INTERVIEW
+    assert saved.method == "llm"
+    store.close()

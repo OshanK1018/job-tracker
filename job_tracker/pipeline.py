@@ -982,21 +982,44 @@ def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncS
     pending_ids = {email.id for email, _label in pending}
     labels = store.list_classifications(LOGIC_VERSION)
     # Unlabeled mail that the rules can now decide is part of the backlog even
-    # when it is no longer in the Claude estimate.
+    # when it is no longer in the Claude estimate. Rules labels and skip
+    # markers are rechecked so a later rules fix can replace them.
     candidates: list[tuple[EmailMessage, Classification | None]] = list(pending)
+    seen = set(pending_ids)
     for email in store.list_messages():
-        if email.id in pending_ids or email.id in labels or not email.body:
+        if email.id in seen or not email.body:
             continue
-        candidates.append((email, None))
+        label = labels.get(email.id)
+        if label is None or label.method == "rules":
+            candidates.append((email, label))
+            seen.add(email.id)
 
-    for email, label in candidates:
-        if label is not None and label.is_application is not None:
+    thread_company: dict[str, str] = {}
+    thread_role: dict[str, str] = {}
+    for email in store.list_messages():
+        label = labels.get(email.id)
+        if not email.thread_id or label is None or not label.company:
             continue
+        if label.is_application is False:
+            continue
+        thread_company.setdefault(email.thread_id, label.company)
+        if label.role:
+            thread_role.setdefault(email.thread_id, label.role)
+
+    undecided: list[tuple[EmailMessage, Classification | None]] = []
+    for email, label in candidates:
         locked = label is not None and label.method == "llm"
+        if locked and label.is_application is True:
+            continue
         if locked and label.status in {Status.REJECTED, Status.INTERVIEW}:
             # Keep the Claude decision. Rules may fill a missing company only
             # when they agree on the same status.
-            decision = decide_without_model(email, settings.owner_email)
+            decision = decide_without_model(
+                email,
+                settings.owner_email,
+                thread_company.get(email.thread_id),
+                thread_role.get(email.thread_id),
+            )
             if (
                 decision.action == "rules"
                 and decision.classification is not None
@@ -1010,7 +1033,14 @@ def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncS
                     LOGIC_VERSION,
                 )
             continue
-        decision = decide_without_model(email, settings.owner_email)
+        if locked and label.company and label.is_application is not False:
+            continue
+        decision = decide_without_model(
+            email,
+            settings.owner_email,
+            thread_company.get(email.thread_id),
+            thread_role.get(email.thread_id),
+        )
         if decision.action == "rules" and decision.classification is not None:
             if _weaker_than_existing(label, decision.classification):
                 stats.classified_fallback += 1
@@ -1020,12 +1050,35 @@ def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncS
                 decided = decided.model_copy(update={"role": label.role})
             store.save_classification(email.id, decided, LOGIC_VERSION)
             stats.classified_rules += 1
+            if email.thread_id and decided.company:
+                thread_company.setdefault(email.thread_id, decided.company)
+                if decided.role:
+                    thread_role.setdefault(email.thread_id, decided.role)
             continue
-        if decision.action == "skip" and label is None:
+        if decision.action == "skip" and (label is None or label.method == "rules"):
             _save_skip(store, email, decision.skip_reason or "rules")
             stats.excluded += 1
             continue
+        undecided.append((email, label))
         stats.classified_fallback += 1
+
+    for email, label in undecided:
+        company = thread_company.get(email.thread_id)
+        if not company:
+            continue
+        decision = decide_without_model(
+            email,
+            settings.owner_email,
+            company,
+            thread_role.get(email.thread_id),
+        )
+        if decision.action != "rules" or decision.classification is None:
+            continue
+        if _weaker_than_existing(label, decision.classification):
+            continue
+        store.save_classification(email.id, decision.classification, LOGIC_VERSION)
+        stats.classified_rules += 1
+        stats.classified_fallback = max(0, stats.classified_fallback - 1)
     return stats
 
 
