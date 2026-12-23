@@ -886,7 +886,11 @@ def _prefer_rules(email: EmailMessage, result: Classification, owner_email: str)
     if decision.action == "rules" and decision.classification is not None:
         if result.method == "llm" and result.status in {Status.REJECTED, Status.INTERVIEW}:
             return result
-        return decision.classification
+        decided = decision.classification
+        # Rules may fill a missing company. Keep the Claude role when rules found none.
+        if result.role and not decided.role:
+            decided = decided.model_copy(update={"role": result.role})
+        return decided
     return result
 
 
@@ -1272,6 +1276,7 @@ def _tidy_company(raw: str | None) -> str:
     text = text.replace("…", " ").replace("...", " ")
     # Keep a closing parenthesis. Stripping it turned "Nurse (RN)" into "Nurse (RN".
     text = re.sub(r"\s+", " ", text).strip(" \t-–—:[]\"'`“”‘’")
+    text = text.strip("\"'")
     return text
 
 

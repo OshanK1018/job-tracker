@@ -1015,7 +1015,10 @@ def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncS
             if _weaker_than_existing(label, decision.classification):
                 stats.classified_fallback += 1
                 continue
-            store.save_classification(email.id, decision.classification, LOGIC_VERSION)
+            decided = decision.classification
+            if label is not None and label.role and not decided.role:
+                decided = decided.model_copy(update={"role": label.role})
+            store.save_classification(email.id, decided, LOGIC_VERSION)
             stats.classified_rules += 1
             continue
         if decision.action == "skip" and label is None:

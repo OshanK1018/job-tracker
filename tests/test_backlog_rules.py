@@ -619,6 +619,68 @@ def test_city_employers_and_mercury_roles_stay_separate():
     assert mercury_roles == {"Support Specialist", "Account Manager"}
 
 
+def test_rules_company_fill_keeps_the_claude_role_and_quotes_are_stripped():
+    first = message(
+        id="city-1",
+        thread_id="t-city-1",
+        from_addr="City of New York <notifications@cityofnewyork.example>",
+        subject="Application update",
+        body="Your application to City of New York was submitted successfully.",
+    )
+    second = message(
+        id="city-2",
+        thread_id="t-city-2",
+        from_addr="City of New York <notifications@cityofnewyork.example>",
+        subject="Application update",
+        body="Your application to City of New York was submitted successfully.",
+    )
+    pairs = prepare_pairs(
+        [
+            (
+                first,
+                classification(
+                    company=None,
+                    role="Computer Associate",
+                    status=Status.APPLIED,
+                    method="llm",
+                    confidence=0.8,
+                ),
+            ),
+            (
+                second,
+                classification(
+                    company=None,
+                    role="Receptionist / Secretary (Office-Wide)",
+                    status=Status.APPLIED,
+                    method="llm",
+                    confidence=0.8,
+                ),
+            ),
+        ],
+        set(),
+    )
+    apps = merge_applications(pairs)
+    assert {app.role for app in apps} == {
+        "Computer Associate",
+        "Receptionist / Secretary (Office-Wide)",
+    }
+    assert {app.company for app in apps} == {"City of New York"}
+
+    quoted = message(
+        id="home",
+        thread_id="t-home",
+        from_addr="Clinic <jobs@clinic.example>",
+        subject="Application update",
+        body="Your application was submitted successfully.",
+    )
+    kept = prepare_pairs(
+        [(quoted, classification(company="'@Home Therapy", role="Aide", method="llm"))],
+        set(),
+    )
+    assert kept[0][1].company == "@Home Therapy"
+    assert sanitize_company('"@Home Therapy"') == "@Home Therapy"
+
+
 def test_bare_sent_recipient_does_not_crash_and_city_employer_is_kept():
     from job_tracker.rules import route_email
 
