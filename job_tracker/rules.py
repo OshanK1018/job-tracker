@@ -254,6 +254,51 @@ def is_ambiguous_subject(subject: str) -> bool:
     return any(phrase in text for phrase in _AMBIGUOUS_SUBJECTS)
 
 
+def _safe_display_company(email: EmailMessage) -> str | None:
+    """Employer from the From display name. A person or a bare city label is not one."""
+    display, _addr = split_address(email.from_addr)
+    company = clean_capture(display)
+    if not company:
+        return None
+    generic = {
+        "jobs",
+        "careers",
+        "hiring",
+        "no reply",
+        "noreply",
+        "notifications",
+        "recruiting",
+        "nyc",
+        "the",
+    }
+    if company.lower() in generic or "@" in company:
+        return None
+    words = company.split()
+    if len(words) == 2 and all(re.fullmatch(r"[A-Z][a-z]+", word) for word in words):
+        return None
+    return company
+
+
+def decide_without_model(email: EmailMessage, owner_email: str = "") -> RouteDecision:
+    """Rules decision for the Claude queue. Does not call a model.
+
+    A clear body status is enough when the employer can be read from the
+    message. Sent mail uses the subject, a Company line, or the recipient.
+    """
+    decision = route_email(email, owner_email)
+    if decision.action != "llm":
+        return decision
+    hints = decision.hints
+    if not hints.company:
+        filled = _safe_display_company(email)
+        if filled:
+            hints = hints.model_copy(update={"company": filled})
+    decided = offline_classification(email, hints)
+    if decided is None:
+        return RouteDecision(action="llm", hints=hints)
+    return RouteDecision(action="rules", hints=hints, classification=decided)
+
+
 def route_email(email: EmailMessage, owner_email: str = "") -> RouteDecision:
     excluded, why = exclusion_reason(email)
     if excluded:
@@ -533,6 +578,14 @@ def _extract_sent(email: EmailMessage) -> RuleHints:
     if not company:
         display, _addr = split_address(email.to_addr)
         company = clean_capture(display)
+        _display, addr = split_address(email.to_addr)
+        local = addr.split("@", 1)[0].lower() if "@" in addr else ""
+        generic_mailbox = local in {"jobs", "careers", "hiring", "hr", "info", "recruiting", "talent"}
+        person = len(company.split()) == 2 and all(
+            re.fullmatch(r"[A-Z][a-z]+", word) for word in company.split()
+        )
+        if company and ("@" in company or (person and not generic_mailbox)):
+            company = None
     return RuleHints(
         company=company,
         role=role,

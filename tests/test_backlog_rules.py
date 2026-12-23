@@ -479,3 +479,178 @@ def test_estimate_uses_the_configured_model_price_and_rules_only_skips_claude(tm
     pending = ambiguous_messages(store, set())
     assert vague.id in {email.id for email, _label in pending}
     store.close()
+
+
+def test_rules_only_does_not_rewrite_a_confident_claude_rejection(tmp_path):
+    rejection = message(
+        id="rej",
+        from_addr="Harbor Labs <jobs@harbor.example>",
+        subject="Update on your application",
+        body="We received your application. We will not be moving forward.",
+    )
+    applied = message(
+        id="app",
+        thread_id="t-app",
+        from_addr="Northwind Labs <jobs@northwind.example>",
+        subject="Thanks",
+        body="Your application to Northwind Labs was submitted successfully.",
+    )
+    store = Store(tmp_path / "keep.sqlite")
+    store.save_message(rejection)
+    store.save_message(applied)
+    store.save_classification(
+        rejection.id,
+        classification(
+            company="Harbor Labs",
+            role="Nurse",
+            status=Status.REJECTED,
+            method="llm",
+            confidence=0.8,
+        ),
+        LOGIC_VERSION,
+    )
+    settings = Settings(database_path=tmp_path / "keep.sqlite", anthropic_api_key="")
+    run_classify_ambiguous(settings, yes=False, rules_only=True, store=store)
+    saved = store.get_classification(rejection.id, LOGIC_VERSION)
+    assert saved is not None
+    assert saved.status == Status.REJECTED
+    assert saved.method == "llm"
+    decided = store.get_classification(applied.id, LOGIC_VERSION)
+    assert decided is not None
+    assert decided.status == Status.APPLIED
+    store.close()
+
+
+def test_rebuild_keeps_a_claude_rejection_and_a_confident_sent_application():
+    rejection = message(
+        id="rej",
+        from_addr="Harbor Labs <jobs@harbor.example>",
+        subject="Update",
+        body="We received your application and will not be moving forward.",
+    )
+    kept = prepare_pairs(
+        [
+            (
+                rejection,
+                classification(
+                    company="Harbor Labs",
+                    role="Nurse",
+                    status=Status.REJECTED,
+                    method="llm",
+                    confidence=0.7,
+                ),
+            )
+        ],
+        set(),
+    )
+    assert len(kept) == 1
+    assert kept[0][1].status == Status.REJECTED
+
+    sent = message(
+        id="sent",
+        thread_id="t-sent",
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Northwind Dental <jobs@northwinddental.example>",
+        subject="Hygienist application — Alex Example",
+        body="I previously worked at a coffee shop. Please consider my application.",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [
+            (
+                sent,
+                classification(
+                    company="Northwind Dental",
+                    role="Hygienist",
+                    status=Status.APPLIED,
+                    method="llm",
+                    is_application=True,
+                ),
+            )
+        ],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert len(pairs) == 1
+    assert pairs[0][1].company == "Northwind Dental"
+    assert pairs[0][1].status == Status.APPLIED
+
+
+def test_city_employers_and_mercury_roles_stay_separate():
+    apps = merge_applications(
+        [
+            (
+                message(id="m1", thread_id="t1", date=dt("2026-10-01")),
+                classification(company="Metropolitan Transportation Authority", role="Operator"),
+            ),
+            (
+                message(id="m2", thread_id="t2", date=dt("2026-10-02")),
+                classification(company="MTA", role="Conductor", status=Status.REJECTED),
+            ),
+            (
+                message(id="m3", thread_id="t3", date=dt("2026-10-03")),
+                classification(company="Metropolitan Transportation Authority", role="Station Agent"),
+            ),
+            (
+                message(id="m4", thread_id="t4", date=dt("2026-10-04")),
+                classification(company="City of New York", role="Clerk"),
+            ),
+            (
+                message(id="m5", thread_id="t5", date=dt("2026-10-05")),
+                classification(company="Mercury", role="Support Specialist"),
+            ),
+            (
+                message(id="m6", thread_id="t6", date=dt("2026-10-06")),
+                classification(company="Mercury", role="Account Manager", status=Status.REJECTED),
+            ),
+        ]
+    )
+    companies = {(app.company, app.role) for app in apps}
+    assert ("Nyc", "") not in companies
+    assert ("NYC", "") not in companies
+    mta_roles = {app.role for app in apps if "Transportation" in app.company or app.company == "MTA"}
+    assert mta_roles == {"Operator", "Conductor", "Station Agent"}
+    assert any(app.company == "City of New York" and app.role == "Clerk" for app in apps)
+    mercury_roles = {app.role for app in apps if app.company == "Mercury"}
+    assert mercury_roles == {"Support Specialist", "Account Manager"}
+
+
+def test_person_names_and_junk_companies_are_not_employers():
+    person = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="Riley Quinn <riley@northwind.example>",
+        subject="Hello",
+        body="Checking in.",
+        label_ids=["SENT"],
+    )
+    pairs = prepare_pairs(
+        [(person, classification(company="Riley Quinn", role=None, method="fallback", confidence=0.2))],
+        set(),
+        owner_email="alex@example.com",
+        user_name="Alex Example",
+    )
+    assert pairs == []
+
+    for junk in (
+        "Paces has been received",
+        "Color, feel free to explore the links below",
+        "Questionnaire Alert",
+        "THE",
+        "noreply@northwind.example",
+        "Monster.com",
+        "DirectDental Jobs",
+        "Candidate Experience site",
+    ):
+        assert sanitize_company(junk) is None
+    assert sanitize_company("People at Northwind Labs") == "Northwind Labs"
+    assert sanitize_company("Northwind Hiring Team") == "Northwind"
+    assert sanitize_company("'*Northwind Team*'") == "Northwind"
+
+    onboard = message(
+        from_addr="Board <news@example.com>",
+        subject="Root Instance — here's what's next",
+        body="Here's what's next for your profile.",
+    )
+    assert is_excluded(onboard)
+    assert sanitize_company("'@Home Therapy") == "@Home Therapy"

@@ -83,7 +83,8 @@ def normalize_company(name: str) -> str:
 
 def company_display_name(name: str) -> str:
     """Prefer the employer over an abbreviation or a recruiting-team label."""
-    stripped = strip_ats_suffix(name.strip()).strip(" \t\"'`“”‘’")
+    stripped = strip_ats_suffix(name.strip()).strip(" \t\"'`“”‘’*")
+    stripped = re.sub(r"^[\s\"'`“”‘’*]+", "", stripped)
     team = _RECRUITING_TEAM_DISPLAY.match(stripped)
     if team:
         stripped = team.group(1).strip()

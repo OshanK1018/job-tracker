@@ -25,7 +25,7 @@ from job_tracker.google_io import (
     build_llm,
     build_sheets_client,
 )
-from job_tracker.models import Classification, EmailMessage
+from job_tracker.models import Classification, EmailMessage, Status
 from job_tracker.quality import ambiguous_for_model, parse_deny_domains
 from job_tracker.rules import route_email
 from job_tracker.sheets import application_to_row, applications_from_sheet, copy_notes_onto, merge_sheet_rows
@@ -963,31 +963,62 @@ def run_daily(
             store.close()
 
 
+def _weaker_than_existing(label: Classification | None, decided: Classification) -> bool:
+    """A Claude rejection or interview must not be replaced by a weaker status."""
+    if label is None or label.method != "llm":
+        return False
+    if label.status not in {Status.REJECTED, Status.INTERVIEW}:
+        return False
+    if decided.is_application is False:
+        return True
+    return decided.status not in {Status.REJECTED, Status.INTERVIEW}
+
+
 def _classify_rules_only(store: Store, settings: Settings, pending, stats: SyncStats) -> SyncStats:
-    """Label the Claude queue from local rules. Uncertain messages are not saved.
+    """Label only the pending queue. Existing confident labels are left alone."""
+    from job_tracker.models import Status
+    from job_tracker.rules import decide_without_model
 
-    ``pending`` is the estimate queue. This walk also includes messages the
-    new rules can decide, which are no longer part of that queue.
-    """
-    from job_tracker.rules import route_email
-
+    pending_ids = {email.id for email, _label in pending}
     labels = store.list_classifications(LOGIC_VERSION)
-    seen: set[str] = set()
-    emails = [email for email, _label in pending]
-    emails.extend(store.list_messages())
-    for email in emails:
-        if email.id in seen:
+    # Unlabeled mail that the rules can now decide is part of the backlog even
+    # when it is no longer in the Claude estimate.
+    candidates: list[tuple[EmailMessage, Classification | None]] = list(pending)
+    for email in store.list_messages():
+        if email.id in pending_ids or email.id in labels or not email.body:
             continue
-        seen.add(email.id)
-        label = labels.get(email.id)
+        candidates.append((email, None))
+
+    for email, label in candidates:
         if label is not None and label.is_application is not None:
             continue
-        decision = route_email(email, settings.owner_email)
+        locked = label is not None and label.method == "llm"
+        if locked and label.status in {Status.REJECTED, Status.INTERVIEW}:
+            # Keep the Claude decision. Rules may fill a missing company only
+            # when they agree on the same status.
+            decision = decide_without_model(email, settings.owner_email)
+            if (
+                decision.action == "rules"
+                and decision.classification is not None
+                and decision.classification.status == label.status
+                and not label.company
+                and decision.classification.company
+            ):
+                store.save_classification(
+                    email.id,
+                    label.model_copy(update={"company": decision.classification.company}),
+                    LOGIC_VERSION,
+                )
+            continue
+        decision = decide_without_model(email, settings.owner_email)
         if decision.action == "rules" and decision.classification is not None:
+            if _weaker_than_existing(label, decision.classification):
+                stats.classified_fallback += 1
+                continue
             store.save_classification(email.id, decision.classification, LOGIC_VERSION)
             stats.classified_rules += 1
             continue
-        if decision.action == "skip":
+        if decision.action == "skip" and label is None:
             _save_skip(store, email, decision.skip_reason or "rules")
             stats.excluded += 1
             continue

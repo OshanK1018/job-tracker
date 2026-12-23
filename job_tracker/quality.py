@@ -590,11 +590,15 @@ def extract_sent_employer(
             user_name=user_name,
             owner_email=owner_email,
         )
+    confident = classification.method == "llm" or classification.is_application is True
     if written:
         company = written
+    elif confident and cached:
+        # The employer often appears in the letter. A confident label stays.
+        company = cached
     elif recipient and _only_in_cover_letter(cached, body, written):
         company = recipient
-    elif cached and not _only_in_cover_letter(cached, body, written):
+    elif cached and not _only_in_cover_letter(cached, body, written) and not _looks_like_person(cached):
         company = cached
     else:
         company = recipient
@@ -684,10 +688,12 @@ def _recipient_company(to_header: str) -> str | None:
     webmail = _personal_webmail(to_header)
     display = _display_company(to_header)
     if display and display.lower() not in _GENERIC_RECIPIENT:
-        if _looks_like_person(display) and (staffing or webmail):
-            display = None
-        else:
-            return _desmash_phrase(display) or display
+        _name, addr = split_address(to_header)
+        local = addr.split("@", 1)[0].lower() if "@" in addr else ""
+        generic_mailbox = local in {"jobs", "careers", "hiring", "hr", "info", "recruiting", "talent"}
+        if "@" in display or (_looks_like_person(display) and not generic_mailbox):
+            return None
+        return _desmash_phrase(display) or display
     if staffing or webmail or _matches_domain(to_header, tuple(_BOARD_NAMES)):
         return None
     return _company_from_domain(sender_domain(to_header))
@@ -700,6 +706,9 @@ def _company_from_domain(domain: str) -> str | None:
         return None
     label = registrable_domain(domain).split(".")[0]
     if not label or label in _WEBMAIL_DOMAINS or label in {"gmail", "yahoo", "outlook", "hotmail"}:
+        return None
+    # A city mail domain is not the employer. nyc.gov must not become "Nyc".
+    if label in {"nyc", "cityofnewyork", "state", "gov"} or domain.endswith(".gov"):
         return None
     parts: list[str] = []
     for chunk in re.split(r"[-_]+", label):
@@ -852,6 +861,11 @@ def _prefer_rules(email: EmailMessage, result: Classification, owner_email: str)
     from job_tracker.filters import noise_reason
     from job_tracker.rules import route_email
 
+    # A Claude rejection or interview stays, even when a later rule disagrees.
+    if result.method == "llm" and result.status in {Status.REJECTED, Status.INTERVIEW}:
+        return result
+    if result.method == "llm" and result.company:
+        return result
     if noise_reason(email):
         return None
     if result.is_application is True or (result.method == "rules" and result.confidence >= 0.8):
@@ -860,6 +874,8 @@ def _prefer_rules(email: EmailMessage, result: Classification, owner_email: str)
     if decision.action == "skip":
         return None
     if decision.action == "rules" and decision.classification is not None:
+        if result.method == "llm" and result.status in {Status.REJECTED, Status.INTERVIEW}:
+            return result
         return decision.classification
     return result
 
@@ -867,6 +883,8 @@ def _prefer_rules(email: EmailMessage, result: Classification, owner_email: str)
 def _still_uncertain(email: EmailMessage, result: Classification) -> bool:
     """True for a leftover model label the rules still cannot decide."""
     if result.is_application is True or result.activity_only:
+        return False
+    if result.method == "llm" and result.company:
         return False
     if result.method == "rules" and result.confidence >= 0.8:
         return False
@@ -1038,6 +1056,7 @@ def select_applications(
         source = board or "Sent"
         if not board and tracked and tracked.source not in {"", "Email"}:
             source = tracked.source
+        status = result.status if result.status in {Status.REJECTED, Status.INTERVIEW} else Status.APPLIED
         incoming.append(
             (
                 email,
@@ -1046,7 +1065,7 @@ def select_applications(
                         "company": company,
                         "role": role,
                         "source": source,
-                        "status": Status.APPLIED,
+                        "status": status,
                         "activity_only": False,
                         "is_application": True,
                     }
@@ -1186,13 +1205,18 @@ def resolve_company_and_source(
         fallback = fallback or _company_from_domain(sender_domain(email.from_addr))
         if fallback and not _looks_like_person(fallback):
             return fallback, raw_source or "Email"
-        if single_given_name:
+        if single_given_name or _looks_like_person(company or ""):
             return None, raw_source or "Email"
         return "Unknown", raw_source or "Email"
     if company and _is_staffing_brand(company, email.from_addr):
         display = _display_company(email.from_addr)
         if display and not _looks_like_person(display) and not _is_staffing_brand(display, email.from_addr):
             return display, raw_source or "Email"
+        company = ""
+    if company and ("@" in company or company.lower() in {"nyc", "the"}):
+        fallback = _signature_company(email.body, company, sender_name)
+        if fallback and not _looks_like_person(fallback) and "@" not in fallback:
+            return fallback, raw_source or "Email"
         company = ""
     if company:
         return company, board or raw_source or "Email"
@@ -1467,12 +1491,63 @@ def _polish_company(text: str) -> str:
     )
     if team:
         text = team.group(1).strip()
-    lowered = text.lower()
+    text = _strip_team_suffix(text)
+    lowered = text.lower().strip(" *")
+    text = text.strip(" *")
     if lowered in _JUNK_COMPANY_NAMES or lowered in _FOOTER_COMPANY or _looks_like_comma_name(text):
+        return ""
+    if _company_phrase_is_junk(text):
         return ""
     if _is_ats_name(text) or _looks_like_board(text):
         return ""
     return text
+
+
+def _strip_team_suffix(text: str) -> str:
+    cleaned = text.strip(" *")
+    patterns = (
+        r"(?i)^people at\s+(.+)$",
+        r"(?i)^(?:the\s+)?(.+?)\s+(?:hiring|talent|recruiting)\s+team$",
+        r"(?i)^(?:the\s+)?(.+?)\s+team$",
+    )
+    if cleaned.lower() in {"hiring team", "talent team", "recruiting team", "the team"}:
+        return ""
+    for pattern in patterns:
+        match = re.match(pattern, cleaned)
+        if match and match.group(1).strip():
+            return match.group(1).strip(" *")
+    return cleaned
+
+
+def _company_phrase_is_junk(text: str) -> bool:
+    lowered = text.lower()
+    if re.search(r"\S+@\S+\.\S+", text) or lowered in {"the", "nyc", "noreply"}:
+        return True
+    if any(
+        phrase in lowered
+        for phrase in (
+            "has been received",
+            "feel free",
+            "taking the time",
+            "questionnaire alert",
+            "candidate experience",
+            "here's what's next",
+            "here’s what’s next",
+        )
+    ):
+        return True
+    compact = re.sub(r"[^a-z0-9]", "", lowered)
+    return compact in {
+        "talemetryservice",
+        "ceipalmail",
+        "wrenapp",
+        "monster",
+        "monstercom",
+        "healthcaresource",
+        "ihire",
+        "directdentaljobs",
+        "directdental",
+    }
 
 
 def _looks_like_comma_name(text: str) -> bool:

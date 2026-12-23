@@ -53,6 +53,8 @@ def noise_reason(email: EmailMessage) -> str:
     subject = (email.subject or "").lower()
     domain = sender_domain(email.from_addr)
     blob = f"{subject}\n{(email.body or '')[:2500]}".lower()
+    if "here's what's next" in blob or "here’s what’s next" in blob:
+        return "Welcome, digest, or onboarding"
     if _confirmed_application(blob):
         return ""
     if "wants your application" in blob or "finish your application" in blob:
@@ -66,6 +68,8 @@ def noise_reason(email: EmailMessage) -> str:
             "opening for you",
             "jobs recommended for you",
             "still interested in these jobs",
+            "recommended for you",
+            "jobs we picked",
         )
     ):
         return "ZipRecruiter suggestion"
