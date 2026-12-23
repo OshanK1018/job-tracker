@@ -182,11 +182,11 @@ def test_sent_cover_letter_does_not_become_the_employer_and_a_reply_inherits_the
         from_addr="Alex Example <alex@example.com>",
         to_addr="Bright Sign <jobs@brightsign.example>",
         subject="Installer application — Alex Example",
-        body="I worked at Starbucks and studied at Hunter College. I am excited about this role.",
+        body="I worked at Corner Cafe and studied at Lakeside College. I am excited about this role.",
         label_ids=["SENT"],
     )
     pairs = prepare_pairs(
-        [(sent, classification(company="Starbucks", role="Barista"))],
+        [(sent, classification(company="Corner Cafe", role="Barista"))],
         set(),
         owner_email="alex@example.com",
         user_name="Alex Example",
@@ -208,13 +208,16 @@ def test_sent_cover_letter_does_not_become_the_employer_and_a_reply_inherits_the
         thread_id="t-sign",
         from_addr="Bright Sign <jobs@brightsign.example>",
         subject="Re: Your application",
-        body="I used to work at Starbucks. Thanks for the note.",
+        body="I used to work at Corner Cafe. Thanks for the note.",
         date=dt("2026-10-05"),
     )
     pairs = prepare_pairs(
         [
             (inbound, classification(company="Bright Sign", role="Installer", status=Status.APPLIED)),
-            (reply, classification(company="Starbucks", role="Barista", status=Status.APPLIED, method="llm")),
+            (
+                reply,
+                classification(company="Corner Cafe", role="Barista", status=Status.APPLIED, method="llm"),
+            ),
         ],
         set(),
     )
@@ -267,17 +270,17 @@ def test_company_names_merge_and_junk_stays_out():
 
     hear, _source = resolve_company_and_source(
         message(
-            from_addr="Carrie McCandlish <carrie@hearusa.example>",
+            from_addr="Alex Rivera <alex@acme-health.example>",
             subject="Following up",
-            body="Hello\n\nThanks,\nCarrie McCandlish\nHearUSA\n",
+            body="Hello\n\nThanks,\nAlex Rivera\nAcme Health\n",
         ),
-        "Carrie McCandlish",
+        "Alex Rivera",
         "Email",
     )
-    assert hear == "HearUSA"
+    assert hear == "Acme Health"
 
-    pawan = message(from_addr="Pawan <pawan@gmail.com>", subject="Hello", body="Checking in.")
-    assert prepare_pairs([(pawan, classification(company="Pawan", role=None))], set()) == []
+    jordan = message(from_addr="Jordan <jordan@gmail.com>", subject="Hello", body="Checking in.")
+    assert prepare_pairs([(jordan, classification(company="Jordan", role=None))], set()) == []
 
     reddit = message(from_addr="Reddit <noreply@reddit.com>", subject="A post", body="New post.")
     assert pre_claude_skip(reddit, set(DEFAULT_DENY_DOMAINS)) == "denylist"
@@ -614,6 +617,44 @@ def test_city_employers_and_mercury_roles_stay_separate():
     assert any(app.company == "City of New York" and app.role == "Clerk" for app in apps)
     mercury_roles = {app.role for app in apps if app.company == "Mercury"}
     assert mercury_roles == {"Support Specialist", "Account Manager"}
+
+
+def test_bare_sent_recipient_does_not_crash_and_city_employer_is_kept():
+    from job_tracker.rules import route_email
+
+    sent = message(
+        from_addr="Alex Example <alex@example.com>",
+        to_addr="jobs@northwind.example",
+        subject="Nurse application — Alex Example",
+        body="Please consider my application.",
+        label_ids=["SENT"],
+    )
+    decision = route_email(sent, "alex@example.com")
+    assert decision.action in {"rules", "llm", "skip"}
+
+    city = message(
+        from_addr="City of New York <notifications@cityofnewyork.example>",
+        subject="Application update",
+        body="Your application to City of New York was received.",
+    )
+    company, source = resolve_company_and_source(city, "City of New York", "Email")
+    assert company == "City of New York"
+    assert source == "Email"
+    pairs = prepare_pairs(
+        [(city, classification(company="City of New York", role="Clerk", method="llm"))],
+        set(),
+    )
+    assert len(pairs) == 1
+    assert pairs[0][1].company == "City of New York"
+
+    assert sanitize_company("@Home Therapy") == "@Home Therapy"
+    assert sanitize_company("noreply@northwind.example") is None
+    kept, _source = resolve_company_and_source(
+        message(from_addr="Clinic <jobs@clinic.example>", subject="Hello", body="Thanks."),
+        "@Home Therapy",
+        "Email",
+    )
+    assert kept == "@Home Therapy"
 
 
 def test_person_names_and_junk_companies_are_not_employers():

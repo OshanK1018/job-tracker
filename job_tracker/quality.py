@@ -771,6 +771,16 @@ def _message_board(email: EmailMessage) -> str | None:
     return _board_name(email.to_addr, "") or _board_name(email.from_addr, "")
 
 
+def _looks_like_personal_name(name: str) -> bool:
+    """A person, including names with an internal capital. Not an employer."""
+    words = (name or "").split()
+    if not 1 <= len(words) <= 3:
+        return False
+    if any(word.lower().strip(".") in _CORP_WORDS or word.lower() in {"of", "the", "and"} for word in words):
+        return False
+    return all(re.fullmatch(r"[A-Z][A-Za-z'\-]+", word) for word in words)
+
+
 def _looks_like_person(name: str) -> bool:
     words = name.split()
     if len(words) != 2:
@@ -1185,12 +1195,17 @@ def resolve_company_and_source(
     given = (sender_name or "").split()
     single_given_name = (
         bool(company)
-        and _personal_webmail(email.from_addr)
+        and (_personal_webmail(email.from_addr) or personal_mailbox)
         and len(given) >= 1
         and company.lower() == given[0].lower()
         and re.fullmatch(r"[A-Za-z][A-Za-z'\-]+", company) is not None
     )
-    same_as_sender = bool(company) and company.lower() == (sender_name or "").lower() and personal_mailbox
+    same_as_sender = (
+        bool(company)
+        and company.lower() == (sender_name or "").lower()
+        and personal_mailbox
+        and _looks_like_personal_name(company)
+    )
     named_person = (
         single_given_name
         or same_as_sender
@@ -1213,7 +1228,7 @@ def resolve_company_and_source(
         if display and not _looks_like_person(display) and not _is_staffing_brand(display, email.from_addr):
             return display, raw_source or "Email"
         company = ""
-    if company and ("@" in company or company.lower() in {"nyc", "the"}):
+    if company and (re.search(r"\S+@\S+\.\S+", company) or company.lower() in {"nyc", "the"}):
         fallback = _signature_company(email.body, company, sender_name)
         if fallback and not _looks_like_person(fallback) and "@" not in fallback:
             return fallback, raw_source or "Email"

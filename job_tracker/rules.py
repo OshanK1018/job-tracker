@@ -581,10 +581,12 @@ def _extract_sent(email: EmailMessage) -> RuleHints:
         _display, addr = split_address(email.to_addr)
         local = addr.split("@", 1)[0].lower() if "@" in addr else ""
         generic_mailbox = local in {"jobs", "careers", "hiring", "hr", "info", "recruiting", "talent"}
-        person = len(company.split()) == 2 and all(
-            re.fullmatch(r"[A-Z][a-z]+", word) for word in company.split()
+        person = (
+            bool(company)
+            and len(company.split()) == 2
+            and all(re.fullmatch(r"[A-Z][a-z]+", word) for word in company.split())
         )
-        if company and ("@" in company or (person and not generic_mailbox)):
+        if company and (re.search(r"\S+@\S+\.\S+", company) or (person and not generic_mailbox)):
             company = None
     return RuleHints(
         company=company,
