@@ -2,6 +2,46 @@ import re
 
 from job_tracker.constants import MISSING_ROLE
 
+_INVISIBLE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
+_COPYRIGHT_PREFIX = re.compile(r"(?i)^\s*(?:\(c\)|©|\(copyright\)|copyright)\s*(?:\d{4})?\s*")
+_RIGHTS_RESERVED = re.compile(r"(?i)\s*(?:,?\s*)?all rights reserved\.?\s*$")
+_REMINDER_PREFIX = re.compile(r"(?i)^reminder:\s*")
+_YOUR_PREFIX = re.compile(r"(?i)^your\s+")
+_VIDEO_SUFFIX = re.compile(r"(?i)\s+(?:video(?:\s+interview)?|interview)\s*$")
+_PERSON_AT_ORG = re.compile(r"^([A-Z][a-z]+)\s+at\s+(.+)$")
+_TRAILING_CLAUSE = re.compile(
+    r"(?i)(?:\s+and giving us\b|\s+for giving us\b|!\s+We\b|,\s+we\b|\s+and taking the time\b).*$"
+)
+_LEGAL_SUFFIX_PERIOD = re.compile(r"(?i)(?:\binc|\bs\.a|\bp\.c)\.$")
+
+
+def strip_invisible(text: str) -> str:
+    return _INVISIBLE.sub("", text or "")
+
+
+def clean_company_candidate(raw: str | None) -> str:
+    """Strip copyright, reminder, and person-at-org wrappers from a company string."""
+    text = strip_invisible(raw or "").strip()
+    if not text:
+        return ""
+    text = _COPYRIGHT_PREFIX.sub("", text).strip()
+    text = _RIGHTS_RESERVED.sub("", text).strip(" ,")
+    keep_period = bool(_LEGAL_SUFFIX_PERIOD.search(text))
+    if not keep_period:
+        text = text.rstrip(".")
+    elif not text.endswith("."):
+        text += "."
+    text = _REMINDER_PREFIX.sub("", text).strip()
+    text = _TRAILING_CLAUSE.sub("", text).strip(" ,!")
+    if _YOUR_PREFIX.match(text) and _VIDEO_SUFFIX.search(text):
+        text = _YOUR_PREFIX.sub("", text).strip()
+        text = _VIDEO_SUFFIX.sub("", text).strip()
+    person_at = _PERSON_AT_ORG.match(text)
+    if person_at and person_at.group(1).lower() not in {"people", "jobs", "careers", "team"}:
+        text = person_at.group(2).strip()
+    return text
+
+
 _COMPANY_SUFFIX = re.compile(r"\b(incorporated|inc|llc|llp|ltd|limited|corp|corporation|company|co|plc|lp)\b")
 # Trailing words that do not make a second employer. "Insurance" is not in
 # this list: Mercury and Mercury Insurance are different companies.

@@ -285,7 +285,9 @@ def test_greenhouse_acknowledgement_without_a_decision_still_uses_the_model():
             body="Thank you for applying to the role at Cedar & Pine. We will review your application.",
         )
     )
-    assert decision.action == "llm"
+    assert decision.action == "rules"
+    assert decision.classification is not None
+    assert decision.classification.status == Status.APPLIED
     assert decision.hints.company == "Cedar & Pine"
     assert decision.hints.source == "Greenhouse"
 

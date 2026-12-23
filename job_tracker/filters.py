@@ -57,6 +57,8 @@ def noise_reason(email: EmailMessage) -> str:
         return "Welcome, digest, or onboarding"
     if _confirmed_application(blob):
         return ""
+    if _job_suggestion(domain, blob):
+        return "Job suggestion"
     if "wants your application" in blob or "finish your application" in blob:
         return ""
     if "complete your application" in blob or "complete the application" in blob:
@@ -74,8 +76,18 @@ def noise_reason(email: EmailMessage) -> str:
     ):
         return "ZipRecruiter suggestion"
 
-    indeed_match = "could be a great match" in blob and "submit a quick application" in blob
-    if domain.endswith("indeed.com") and indeed_match:
+    indeed_host = domain.endswith("indeed.com") or domain.endswith("match.indeed.com")
+    indeed_invite = any(
+        phrase in blob
+        for phrase in (
+            "could be a great match",
+            "invitation to apply",
+            "invited to apply",
+            "know you are interested",
+            "know you're interested",
+        )
+    )
+    if indeed_host and indeed_invite and "interview" not in blob and not _confirmed_application(blob):
         return "Indeed suggestion"
 
     if domain.endswith("linkedin.com") and any(
@@ -115,6 +127,10 @@ def noise_reason(email: EmailMessage) -> str:
             "welcome to linkedin",
             "welcome to handshake",
             "welcome to the board",
+            "welcome to teamwork",
+            "welcome to ihire",
+            "earn your degree",
+            "degree program",
         )
     ):
         return "Welcome, digest, or onboarding"
@@ -170,6 +186,51 @@ def _confirmed_application(text: str) -> bool:
             "thanks for applying",
         )
     )
+
+
+def _job_suggestion(domain: str, blob: str) -> bool:
+    """Board suggestions and service promos are not applications."""
+    suggestion = any(
+        phrase in blob
+        for phrase in (
+            "could be a great match",
+            "recommended for you",
+            "opening for you",
+            "jobs recommended for you",
+            "still interested in these jobs",
+        )
+    )
+    board = (
+        domain.endswith(
+            (
+                "indeed.com",
+                "ziprecruiter.com",
+                "linkedin.com",
+                "ihire.com",
+                "ihirebanking.com",
+                "teamworkonline.com",
+                "haystackapp.com",
+            )
+        )
+        or "ihire" in domain
+    )
+    if suggestion and (board or "submit a quick application" in blob):
+        return True
+    if domain.endswith("linkedin.com") and any(
+        phrase in blob
+        for phrase in (
+            "your posts",
+            "post analytics",
+            "posts got",
+            "see what's happening",
+            "see what’s happening",
+        )
+    ):
+        return True
+    board_promo = "ihire" in domain or domain.endswith(("teamworkonline.com", "haystackapp.com"))
+    if board_promo and "application" not in blob and "interview" not in blob:
+        return True
+    return False
 
 
 def exclusion_reason(email: EmailMessage) -> tuple[bool, str]:

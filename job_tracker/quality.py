@@ -4,7 +4,7 @@ import re
 
 from job_tracker.mail import clean_capture, sender_domain, split_address
 from job_tracker.models import Classification, EmailMessage, Status
-from job_tracker.normalize import display_role, strip_ats_suffix
+from job_tracker.normalize import clean_company_candidate, display_role, strip_ats_suffix, strip_invisible
 from job_tracker.rules import detect_body_status
 
 # Retail and rewards mail that showed up as fake applications. Extra domains
@@ -103,6 +103,8 @@ _ATS_DOMAINS = (
     "myworkday.com",
     "workday.com",
     "icims.com",
+    "dayforcehcm.com",
+    "dayforce.com",
     "smartrecruiters.com",
     "workable.com",
     "workablemail.com",
@@ -122,6 +124,7 @@ _ATS_DOMAINS = (
     "breezy.hr",
     "breezyhr.com",
     "directdental.com",
+    "gem.com",
 )
 
 _BOARD_NAMES = {
@@ -135,6 +138,8 @@ _BOARD_NAMES = {
     "myworkday.com": "Workday",
     "lever.co": "Lever",
     "icims.com": "iCIMS",
+    "dayforcehcm.com": "Dayforce",
+    "dayforce.com": "Dayforce",
     "smartrecruiters.com": "SmartRecruiters",
     "workable.com": "Workable",
     "workablemail.com": "Workable",
@@ -151,6 +156,10 @@ _BOARD_NAMES = {
     "breezy.hr": "Breezy HR",
     "breezyhr.com": "Breezy HR",
     "directdental.com": "DirectDental",
+    "ihire.com": "iHire",
+    "ihirebanking.com": "iHire",
+    "teamworkonline.com": "Teamwork Online",
+    "gem.com": "Gem",
 }
 
 _STRONG_APPLICATION = (
@@ -220,6 +229,8 @@ _NOT_AN_EMPLOYER = {
     "greenhouse",
     "breezy hr",
     "breezy",
+    "breezy mail",
+    "gem",
     "directdental",
     "direct dental",
 }
@@ -699,6 +710,15 @@ def _recipient_company(to_header: str) -> str | None:
     return _company_from_domain(sender_domain(to_header))
 
 
+def _looks_like_domain_abbrev(name: str, email: EmailMessage) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    if not compact or " " in (name or "").strip() or len(compact) > 12:
+        return False
+    domain = sender_domain(email.from_addr) or sender_domain(email.to_addr)
+    label = registrable_domain(domain).split(".")[0] if domain else ""
+    return compact == re.sub(r"[^a-z0-9]", "", label.lower())
+
+
 def _company_from_domain(domain: str) -> str | None:
     if not domain or _is_ats(domain) or _is_hiring_sender(domain):
         return None
@@ -868,29 +888,53 @@ def _prefer_rules(email: EmailMessage, result: Classification, owner_email: str)
     A confident rules label stays. Noise mail is dropped. A model label with
     is_application true stays unless the message is noise.
     """
-    from job_tracker.filters import noise_reason
-    from job_tracker.rules import route_email
+    from job_tracker.filters import exclusion_reason, noise_reason
+    from job_tracker.rules import decide_without_model
 
     # A Claude rejection or interview stays, even when a later rule disagrees.
     if result.method == "llm" and result.status in {Status.REJECTED, Status.INTERVIEW}:
         return result
-    if result.method == "llm" and result.company:
-        return result
     if noise_reason(email):
         return None
-    if result.is_application is True or (result.method == "rules" and result.confidence >= 0.8):
+    excluded, _why = exclusion_reason(email)
+    if result.is_application is False and (excluded or pre_claude_skip(email, set(DEFAULT_DENY_DOMAINS))):
         return result
-    decision = route_email(email, owner_email)
+    # Confident Claude labels that already name a company stay, unless they are noise.
+    if result.method == "llm" and result.company and result.is_application is not False:
+        return result
+    decision = decide_without_model(email, owner_email)
+    if result.is_application is False:
+        if (
+            decision.action == "rules"
+            and decision.classification is not None
+            and decision.classification.company
+        ):
+            return decision.classification
+        return result
     if decision.action == "skip":
-        return None
+        # Keep the cached label so is_non_job can record the drop reason.
+        return result
     if decision.action == "rules" and decision.classification is not None:
-        if result.method == "llm" and result.status in {Status.REJECTED, Status.INTERVIEW}:
-            return result
         decided = decision.classification
         # Rules may fill a missing company. Keep the Claude role when rules found none.
         if result.role and not decided.role:
             decided = decided.model_copy(update={"role": result.role})
+        kept_company = sanitize_company(result.company, email.from_addr) if result.company else None
+        sent = "SENT" in email.label_ids
+        if kept_company and not sent and not kept_company.lower().startswith("unknown"):
+            decided = decided.model_copy(update={"company": kept_company})
+        if result.method == "llm" and result.company and not decided.company:
+            return result
+        if result.status in {Status.REJECTED, Status.INTERVIEW} and decided.status not in {
+            Status.REJECTED,
+            Status.INTERVIEW,
+        }:
+            return result.model_copy(update={"company": decided.company or result.company})
         return decided
+    if result.method == "llm" and result.company:
+        return result
+    if result.is_application is True or (result.method == "rules" and result.confidence >= 0.8):
+        return result
     return result
 
 
@@ -935,7 +979,10 @@ def _inherit_thread_replies(
         for email, result in ordered:
             if email.id == anchor_email.id:
                 continue
-            if not _REPLY_SUBJECT.match(email.subject or "") and not result.activity_only:
+            reminder = bool(
+                re.search(r"(?i)\b(?:reminder|interview|schedule|meeting)\b", email.subject or "")
+            )
+            if not _REPLY_SUBJECT.match(email.subject or "") and not result.activity_only and not reminder:
                 continue
             replaced[email.id] = result.model_copy(
                 update={
@@ -972,11 +1019,14 @@ def select_applications(
         if result is None:
             drop("no_classification")
             continue
-        if result.is_application is False:
+        if result.is_application is False and result.method == "llm":
             drop("not_job_related")
             continue
         result = _prefer_rules(email, result, owner_email)
         if result is None:
+            drop("not_job_related")
+            continue
+        if result.is_application is False:
             drop("not_job_related")
             continue
         if _is_survey(email, result):
@@ -1166,6 +1216,15 @@ def resolve_company_and_source(
         user_name=user_name,
         owner_email=owner_email,
     )
+    if company and _looks_like_domain_abbrev(company, email):
+        fuller = _employer_not_ats(
+            _employer_from_text(email.subject, email.body),
+            _employer_display_name(email),
+            user_name=user_name,
+            owner_email=owner_email,
+        )
+        if fuller and not _looks_like_domain_abbrev(fuller, email):
+            company = fuller
     if _is_ats_name(company or "") or _looks_like_board(company or ""):
         if not board and company:
             board = _board_name("", company)
@@ -1246,6 +1305,16 @@ def resolve_company_and_source(
     signature = _signature_company(email.body, sender_name)
     if signature and not _looks_like_person(signature):
         return signature, raw_source or "Email"
+    display = _employer_display_name(email)
+    if display and not _looks_like_board(display) and not _is_ats_name(display):
+        cleaned = sanitize_company(display, "", user_name=user_name, owner_email=owner_email)
+        if cleaned:
+            return cleaned, raw_source or "Email"
+    domain_company = _company_from_domain(sender_domain(email.from_addr))
+    if domain_company:
+        cleaned = sanitize_company(domain_company, "", user_name=user_name, owner_email=owner_email)
+        if cleaned and not _looks_like_person(cleaned):
+            return cleaned, raw_source or "Email"
     return None, raw_source or "Email"
 
 
@@ -1269,7 +1338,7 @@ def ambiguous_for_model(email: EmailMessage, classification: Classification, den
 def _tidy_company(raw: str | None) -> str:
     if not raw:
         return ""
-    text = raw.strip()
+    text = clean_company_candidate(strip_invisible(raw)).strip()
     text = re.sub(r"\]\(https?://\S*", " ", text)
     text = re.sub(r"https?://\S+", " ", text)
     text = text.replace("](", " ")
@@ -1298,7 +1367,46 @@ def _company_is_junk(text: str) -> bool:
         return True
     if _SENTENCE_MARK.search(text):
         return True
+    if _looks_like_street_address(text):
+        return True
+    if _looks_like_subject_or_fragment(text):
+        return True
     return False
+
+
+def _looks_like_subject_or_fragment(text: str) -> bool:
+    lowered = text.lower()
+    if any(
+        phrase in lowered
+        for phrase in (
+            "further action",
+            "may be required",
+            "for your job",
+            "all rights reserved",
+            "(c)",
+            "©",
+        )
+    ):
+        return True
+    if text[:1].islower() and (text.lower().startswith(("our ", "your ", "we ", "i ")) or " " in text):
+        return True
+    if re.search(r"\([^)]*$", text):
+        return True
+    return False
+
+
+def _looks_like_street_address(text: str) -> bool:
+    """A postal address is not an employer."""
+    value = (text or "").strip(" |")
+    street = re.search(
+        r"\b(?:st|street|ave|avenue|rd|road|dr|drive|blvd|ln|lane|way|pkwy|parkway|ct|court)\b",
+        value,
+        re.IGNORECASE,
+    )
+    zip_code = re.search(r"\b\d{5}(?:-\d{4})?\b", value)
+    if street and zip_code:
+        return True
+    return bool(re.match(r"^\d+\s+\S+", value) and (street or zip_code or "," in value))
 
 
 def _has_strong_application_signal(text: str) -> bool:
@@ -1396,7 +1504,7 @@ def _looks_like_board(company: str) -> bool:
 def _employer_from_text(subject: str, body: str) -> str | None:
     text = f"{subject}\n{body}"
     patterns = (
-        r"(?i)your application to\s+([A-Z][^.\n]{1,120}?)(?=\s+(?:was|has|is|for)\b|[.]|$)",
+        r"(?i)your application to\s+([A-Z][^.\n]{1,120}?)(?=\s+(?:was|has|is)\b|[.]|$)",
         r"(?i)your application for\s+.+?\s+at\s+([^.\n]{2,160})",
         r"(?i)applied to\s+.+?\s+at\s+([^.\n]{2,160})",
         r"(?i)\bat ([A-Z][^.\n]{1,160})",
@@ -1419,6 +1527,13 @@ _JUNK_COMPANY_NAMES = {
     "temp jobs inbox",
     "jobs inbox",
     "careers inbox",
+    "work",
+    "haystackapp",
+    "haystack",
+    "teamworkonline",
+    "teamwork online",
+    "ihirebanking partners",
+    "ihire banking partners",
 }
 
 # Product names that are an ATS, not the employer. BambooHR and ApplyToJob
@@ -1432,6 +1547,8 @@ _ATS_NAME_KEYS = frozenset(
         "mygreenhouse",
         "myworkday",
         "icims",
+        "dayforce",
+        "dayforcehcm",
         "jobvite",
         "taleo",
         "smartrecruiters",
@@ -1442,6 +1559,8 @@ _ATS_NAME_KEYS = frozenset(
         "successfactors",
         "breezyhr",
         "breezy",
+        "breezymail",
+        "gem",
         "directdental",
     }
 )
@@ -1516,7 +1635,7 @@ def _polish_company(text: str) -> str:
     text = text.strip(" *")
     if lowered in _JUNK_COMPANY_NAMES or lowered in _FOOTER_COMPANY or _looks_like_comma_name(text):
         return ""
-    if _company_phrase_is_junk(text):
+    if _looks_like_street_address(text) or _company_phrase_is_junk(text):
         return ""
     if _is_ats_name(text) or _looks_like_board(text):
         return ""
@@ -1565,6 +1684,13 @@ def _company_phrase_is_junk(text: str) -> bool:
         "monstercom",
         "healthcaresource",
         "ihire",
+        "ihirebanking",
+        "ihirebankingpartners",
+        "haystackapp",
+        "haystack",
+        "teamworkonline",
+        "dayforce",
+        "dayforcehcm",
         "directdentaljobs",
         "directdental",
     }
