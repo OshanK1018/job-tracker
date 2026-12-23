@@ -9,6 +9,10 @@ _REMINDER_PREFIX = re.compile(r"(?i)^reminder:\s*")
 _YOUR_PREFIX = re.compile(r"(?i)^your\s+")
 _VIDEO_SUFFIX = re.compile(r"(?i)\s+(?:video(?:\s+interview)?|interview)\s*$")
 _PERSON_AT_ORG = re.compile(r"^([A-Z][a-z]+)\s+at\s+(.+)$")
+_TRAILING_CLAUSE = re.compile(
+    r"(?i)(?:\s+and giving us\b|\s+for giving us\b|!\s+We\b|,\s+we\b|\s+and taking the time\b).*$"
+)
+_LEGAL_SUFFIX_PERIOD = re.compile(r"(?i)(?:\binc|\bs\.a|\bp\.c)\.$")
 
 
 def strip_invisible(text: str) -> str:
@@ -21,8 +25,14 @@ def clean_company_candidate(raw: str | None) -> str:
     if not text:
         return ""
     text = _COPYRIGHT_PREFIX.sub("", text).strip()
-    text = _RIGHTS_RESERVED.sub("", text).strip(" ,.")
+    text = _RIGHTS_RESERVED.sub("", text).strip(" ,")
+    keep_period = bool(_LEGAL_SUFFIX_PERIOD.search(text))
+    if not keep_period:
+        text = text.rstrip(".")
+    elif not text.endswith("."):
+        text += "."
     text = _REMINDER_PREFIX.sub("", text).strip()
+    text = _TRAILING_CLAUSE.sub("", text).strip(" ,!")
     if _YOUR_PREFIX.match(text) and _VIDEO_SUFFIX.search(text):
         text = _YOUR_PREFIX.sub("", text).strip()
         text = _VIDEO_SUFFIX.sub("", text).strip()

@@ -1039,8 +1039,8 @@ def test_board_confirmations_stay_and_board_promos_are_excluded():
 def test_company_extraction_rejects_copyright_subjects_and_fragments():
     from job_tracker.rules import decide_without_model, fill_company
 
-    assert sanitize_company("(c)2026 Northwind Labs, Inc. All rights reserved.") == "Northwind Labs, Inc"
-    assert sanitize_company("© 2026 Northwind Labs, Inc. All rights reserved.") == "Northwind Labs, Inc"
+    assert sanitize_company("(c)2026 Northwind Labs, Inc. All rights reserved.") == "Northwind Labs, Inc."
+    assert sanitize_company("© 2026 Northwind Labs, Inc. All rights reserved.") == "Northwind Labs, Inc."
     assert sanitize_company("Further Action May Be Required For Your Job") is None
     assert sanitize_company("Reminder: Your Harbor Health video") == "Harbor Health"
     assert sanitize_company("Your Harbor Health video") == "Harbor Health"
@@ -1203,3 +1203,62 @@ def test_indeed_match_invitations_with_old_needs_action_labels_are_dropped():
     )
     assert len(kept_real) == 1
     assert kept_real[0][1].company == "Harborline Systems"
+
+
+def test_gem_ats_rejections_keep_the_employer_not_the_platform():
+    from job_tracker.rules import decide_without_model, fill_company
+
+    interest = message(
+        id="gem-1",
+        thread_id="t-gem-1",
+        from_addr="Gem <noreply@appreview.gem.com>",
+        subject="Update on your application",
+        body=(
+            "Thank you for your interest in Northwind Labs and giving us the opportunity "
+            "to review your application. We will not be moving forward."
+        ),
+    )
+    bang = message(
+        id="gem-2",
+        thread_id="t-gem-2",
+        from_addr="Gem <noreply@gem.com>",
+        subject="Update on your application",
+        body=(
+            "Thank you for your interest in Harbor Health! We are writing to let you know "
+            "we have decided to pursue other candidates."
+        ),
+    )
+    taking = message(
+        id="gem-3",
+        thread_id="t-gem-3",
+        from_addr="Gem <noreply@appreview.gem.com>",
+        subject="Update on your application",
+        body=(
+            "Thank you for your interest in Cedar Dental for giving us the chance to review "
+            "your materials, we will not be moving forward."
+        ),
+    )
+    for email, company in (
+        (interest, "Northwind Labs"),
+        (bang, "Harbor Health"),
+        (taking, "Cedar Dental"),
+    ):
+        decided = decide_without_model(email)
+        assert decided.classification is not None
+        assert decided.classification.status == Status.REJECTED
+        assert decided.classification.company == company
+        assert decided.classification.company != "Gem"
+        assert fill_company(email) == company
+        resolved, source = resolve_company_and_source(email, decided.classification.company, "Email")
+        assert resolved == company
+        assert source == "Gem"
+        kept = prepare_pairs(
+            [(email, classification(company=company, status=Status.REJECTED, method="rules"))],
+            set(),
+        )
+        assert kept[0][1].company == company
+
+    assert sanitize_company("Northwind Labs, Inc.") == "Northwind Labs, Inc."
+    assert sanitize_company("Harbor S.A.") == "Harbor S.A."
+    assert sanitize_company("Kindling P.C.") == "Kindling P.C."
+    assert sanitize_company("Gem") is None

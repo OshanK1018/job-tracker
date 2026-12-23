@@ -358,6 +358,7 @@ _ATS_OR_BOARD_NAMES = {
     "teamwork online",
     "breezy mail",
     "breezy",
+    "gem",
 }
 
 _WEBMAIL_DOMAINS = {
@@ -397,6 +398,7 @@ _BOARD_OR_ATS_DOMAINS = (
     "teamworkonline.com",
     "smartrecruiters.com",
     "craigslist.org",
+    "gem.com",
 )
 
 _SUBJECT_COMPANY = (
@@ -720,6 +722,8 @@ def extract_fields(email: EmailMessage, owner_email: str = "") -> RuleHints:
         return _ats_hint("iCIMS", email.from_addr, subject, body)
     if domain.endswith("dayforcehcm.com") or domain.endswith("dayforce.com"):
         return _ats_hint("Dayforce", email.from_addr, subject, body)
+    if domain.endswith("gem.com"):
+        return _ats_hint("Gem", email.from_addr, subject, body)
 
     return RuleHints(
         company=_generic_company(subject, body),

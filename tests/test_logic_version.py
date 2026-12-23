@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Update this hash when rules.py changes. Bump LOGIC_VERSION only when cached
 # model labels must be recomputed. A post-processing change must keep the version.
 # See CONTRIBUTING.md.
-_RULES_SHA256 = "32139ad40c3b09dcf6b34fe243cbf851c844c62c8299361032cfa9a96572a441"
+_RULES_SHA256 = "08ced49c24d1447c07ce28de10527074ec70bed0f2355249f1cf3e4cee56fdb1"
 
 
 def test_rules_hash_reminds_you_to_bump_logic_version():

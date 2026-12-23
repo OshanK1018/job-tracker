@@ -124,6 +124,7 @@ _ATS_DOMAINS = (
     "breezy.hr",
     "breezyhr.com",
     "directdental.com",
+    "gem.com",
 )
 
 _BOARD_NAMES = {
@@ -158,6 +159,7 @@ _BOARD_NAMES = {
     "ihire.com": "iHire",
     "ihirebanking.com": "iHire",
     "teamworkonline.com": "Teamwork Online",
+    "gem.com": "Gem",
 }
 
 _STRONG_APPLICATION = (
@@ -228,6 +230,7 @@ _NOT_AN_EMPLOYER = {
     "breezy hr",
     "breezy",
     "breezy mail",
+    "gem",
     "directdental",
     "direct dental",
 }
@@ -1557,6 +1560,7 @@ _ATS_NAME_KEYS = frozenset(
         "breezyhr",
         "breezy",
         "breezymail",
+        "gem",
         "directdental",
     }
 )
